@@ -1,0 +1,15 @@
+{
+  "name": "@flash/editor-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "echo \"No tests yet in @flash/editor-studio\""
+  },
+  "dependencies": {
+    "@flash/schema-protocol": "workspace:*",
+    "@flash/ui-materials": "workspace:*"
+  }
+}
