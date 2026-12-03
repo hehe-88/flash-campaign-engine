@@ -47,10 +47,15 @@ model Page {
 // - 联合唯一索引：@@unique([pageId, versionNum])
 //   （思考：为什么既能防并发发布版本号冲突，又能加速 `WHERE page_id = ? ORDER BY version_num DESC`？）
 model PageRelease {
-  id     String @id @default(cuid()) @db.VarChar(36)
-  pageId String @map("page_id") @db.VarChar(36)
-  page   Page   @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  id             String   @id @default(cuid()) @db.VarChar(36)
+  pageId         String   @map("page_id") @db.VarChar(36)
+  page           Page     @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  versionNum     Int      @map("version_num")
+  schemaSnapshot Json     @map("schema_snapshot")
+  staticHtmlPath String?  @map("static_html_path") @db.VarChar(255)
+  createdAt      DateTime @default(now()) @map("created_at")
 
+  @@unique([pageId, versionNum])
   @@map("page_releases")
 }
 
@@ -74,10 +79,21 @@ model PageRelease {
 // 索引要求：
 // - 普通索引：@@index([pageId])（加速按活动页拉取关联优惠券列表）
 model Coupon {
-  id     String @id @default(cuid()) @db.VarChar(36)
-  pageId String @map("page_id") @db.VarChar(36)
-  page   Page   @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  id             String        @id @default(cuid()) @db.VarChar(36)
+  pageId         String        @map("page_id") @db.VarChar(36)
+  page           Page          @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  title          String        @db.VarChar(128)
+  discountCents  Int           @map("discount_cents")
+  thresholdCents Int           @map("threshold_cents")
+  totalStock     Int           @map("total_stock")
+  remainingStock Int           @map("remaining_stock")
+  perUserLimit   Int           @default(1) @map("per_user_limit")
+  startAt        DateTime      @map("start_at")
+  endAt          DateTime      @map("end_at")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  claims         CouponClaim[]
 
+  @@index([pageId])
   @@map("coupons")
 }
 
@@ -95,8 +111,14 @@ model Coupon {
 // - 联合唯一索引：@@unique([couponId, userId])
 //   （即便极端故障下 Redis 主从切换丢失已领集合，MySQL 唯一索引也会在落库层兜底拒绝“一人多领”！）
 model CouponClaim {
-  id BigInt @id @default(autoincrement())
+  id             BigInt   @id @default(autoincrement())
+  couponId       String   @map("coupon_id") @db.VarChar(36)
+  coupon         Coupon   @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  userId         String   @map("user_id") @db.VarChar(64)
+  idempotencyKey String   @unique @map("idempotency_key") @db.VarChar(64)
+  createdAt      DateTime @default(now()) @map("created_at")
 
+  @@unique([couponId, userId])
   @@map("coupon_claims")
 }
 
@@ -116,7 +138,14 @@ model CouponClaim {
 // - 复合索引：@@index([pageId, releaseId, eventType, createdAt])
 //   （思考：为什么范围查询列 `createdAt` 必须放在复合索引的最后一列，而不能放在 `eventType` 前面？）
 model TelemetryEvent {
-  id BigInt @id @default(autoincrement())
+  id          BigInt   @id @default(autoincrement())
+  pageId      String   @map("page_id") @db.VarChar(36)
+  releaseId   String   @map("release_id") @db.VarChar(36)
+  eventType   String   @map("event_type") @db.VarChar(32)
+  userId      String?  @map("user_id") @db.VarChar(64)
+  metricsJson Json?    @map("metrics_json")
+  createdAt   DateTime @default(now()) @map("created_at")
 
+  @@index([pageId, releaseId, eventType, createdAt])
   @@map("telemetry_events")
 }

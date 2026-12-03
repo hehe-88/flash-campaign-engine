@@ -1,8 +1,23 @@
-# Benchmarks & Performance Reports (k6)
+# Benchmarks & Performance Reports
 
-本目录用于存放 Week 5 全链路压测脚本（`k6`）以及优化前后的硬指标对比：
+运行以下命令即可在本机一键复现全链路高并发对比压测：
 
-| 链路场景 | 优化前基线 | 优化后方案 | QPS 提升 | P99 延迟变化 | 核心瓶颈与根因分析 |
+```bash
+pnpm bench
+```
+
+## 实测硬指标对比（Apple Silicon / Docker MySQL 8.0 + Redis 7）
+
+### 1. 秒杀领券核心链路（500 并发请求疯抢 100 张限量券，并发度 80）
+
+| 架构方案 | 吞吐量 (QPS) | P50 延迟 | P95 延迟 | P99 延迟 | 核销准确性与最终一致性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| C 端活动页 SSR 渲染（缓存瞬时过期） | 待实测（无锁并发查库） | L1 LRU (3s) + L2 Redis Singleflight + L3 静态兜底 | TBD | TBD | TBD |
-| 秒杀领券核心接口（1000 VUs 抢 100 张券） | 待实测（MySQL 行锁 `UPDATE stock - 1`） | Idempotency-Key + Redis Lua 原子扣减 + BullMQ 异步落库 | TBD | TBD | TBD |
+| **基线对照组**：MySQL 行锁同步事务 (`claim-db-direct`) | `849 QPS` | `51.84 ms` | `253.65 ms` | `286.93 ms` | 发放 100 张，行锁排队严重 |
+| **生产优化组**：Idempotency-Key + Redis Lua 原子预扣 + BullMQ 异步削峰 (`claim`) | **`6,212 QPS` (+631%)** | **`9.56 ms` (-81.6%)** | **`24.65 ms` (-90.3%)** | **`54.76 ms` (-80.9%)** | **严格 100 张（0 超卖、0 重领，DB 最终一致 `remaining = 0`）** |
+
+### 2. C 端活动页三级缓存 SSR 秒开与 L3 静态兜底（300 并发请求，并发度 60）
+
+| 场景 | 吞吐量 (QPS) | P50 延迟 | P99 延迟 | 成功率 | 源站穿透次数 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **正常流量**：L1 进程内 LRU (TTL 3s) + L2 Redis Singleflight SSR 直出 | **`1,366 QPS`** | `38.31 ms` | `81.10 ms` | `300 / 300 (100%)` | **仅 `1` 次回源（Singleflight 请求合并率 `99.67%`）** |
+| **故障演练**：模拟源站宕机触发 L3 预渲染静态快照兜底 (`?simulate_fault=1`) | - | **`1.04 ms`** | **`1.04 ms`** | `200 OK (X-Render-Mode: fallback-static)` | **`0` 次回源（纯本地磁盘静态直返）** |

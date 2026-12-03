@@ -4,12 +4,23 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json --noEmit",
+    "dev": "vite --port 5188",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "echo \"No tests yet in @flash/editor-studio\""
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@flash/schema-protocol": "workspace:*",
-    "@flash/ui-materials": "workspace:*"
+    "@flash/ui-materials": "workspace:*",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zustand": "^5.0.2"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.0.3"
   }
 }

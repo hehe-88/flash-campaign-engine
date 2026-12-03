@@ -1,2 +1,6 @@
-// Week 2: Isomorphic marketing materials (Zero-drift Countdown, CouponCard, Anti-CLS Banner, ProductGrid)
-export const UI_MATERIALS_VERSION = '0.1.0';
+export * from './context.js';
+export * from './PageRenderer.js';
+export * from './materials/BannerMaterial.js';
+export * from './materials/CountdownMaterial.js';
+export * from './materials/CouponCardMaterial.js';
+export * from './materials/ProductGridMaterial.js';

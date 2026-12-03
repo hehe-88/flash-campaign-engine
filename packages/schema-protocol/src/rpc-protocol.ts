@@ -21,6 +21,8 @@ export type SchemaPatch =
     parentId: NodeId;
     index: number;
     node: ComponentNode;
+    /** 当通过 Undo 恢复一整棵被删容器子树时，携带包含后代节点的完整字典 */
+    subtree?: Record<NodeId, ComponentNode>;
   }
   | {
     op: 'remove_node';

@@ -31,10 +31,6 @@ export const baseNodeFields = {
   style: NodeStyleSchema.optional(),
 };
 
-// ============================================================================
-// 已内置参考样板：1. PageRoot（页面根容器） & 2. Banner（防 CLS 头图物料）
-// ============================================================================
-
 export const PageRootPropsSchema = z.object({
   title: z.string().min(1, '活动标题不能为空'),
   backgroundColor: z.string().default('#f5f5f5'),
@@ -63,9 +59,6 @@ export const BannerNodeSchema = z.object({
   props: BannerPropsSchema,
 });
 
-// ============================================================================
-// ✍️ TODO (Task 1.1)：请亲手完成以下 3 个核心营销物料 Schema，并注册进判别联合
-// ============================================================================
 //
 // 1. Countdown（高精度零漂移倒计时组件）
 //    - type: z.literal('Countdown')
@@ -148,8 +141,6 @@ export const ProductGridNodeSchema = z.object({
 /**
  * 跨端组件节点判别联合（Discriminated Union）
  * 编译期可自动收窄 node.props 类型，运行期按 node.type 做 O(1) 哈希分发校验。
- *
- * ✍️ TODO (Task 1.1)：把你实现的 CountdownNodeSchema、CouponCardNodeSchema、ProductGridNodeSchema 加入下方联合数组！
  */
 export const ComponentNodeSchema = z.discriminatedUnion('type', [
   PageRootNodeSchema,
@@ -159,5 +150,9 @@ export const ComponentNodeSchema = z.discriminatedUnion('type', [
   ProductGridNodeSchema
 ]);
 
+export type BannerProps = z.infer<typeof BannerPropsSchema>;
+export type CountdownProps = z.infer<typeof CountdownPropsSchema>;
+export type CouponCardProps = z.infer<typeof CouponCardPropsSchema>;
+export type ProductGridProps = z.infer<typeof ProductGridPropsSchema>;
 export type ComponentNode = z.infer<typeof ComponentNodeSchema>;
 export type ComponentType = ComponentNode['type'];
