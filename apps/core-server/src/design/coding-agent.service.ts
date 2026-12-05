@@ -42,11 +42,123 @@ import { REPO_ROOT } from '../storage/local-store.service.js';
 
 const UI_MATERIALS_DIR = join(REPO_ROOT, 'packages/ui-materials');
 const WORK_DIR = join(UI_MATERIALS_DIR, 'design-work');
+const MATERIALS_DIR = join(UI_MATERIALS_DIR, 'src/materials');
 const DRAFTS_DIR = join(UI_MATERIALS_DIR, 'src/design/drafts');
 const PUBLISHED_DIR = join(UI_MATERIALS_DIR, 'src/design/published');
 const TSC_BIN = createRequire(import.meta.url).resolve('typescript/bin/tsc', {
   paths: [REPO_ROOT],
 });
+
+/**
+ * 显式化、版本化的统一低代码组件协议规范（注入给 Agent 2 的核心约束）
+ */
+export const COMPONENT_PROTOCOL_SPEC = {
+  version: '1.0.0',
+  rules: [
+    'Return ONLY a JSON object {"component":"function Component(props: Props): React.ReactElement { ... }"} with exactly one complete function declaration.',
+    'React and type Props are injected by the wrapper; NEVER write import/export statements or extra top-level declarations.',
+    'Use React.useState for local UI interactions (tabs, search filter, favorite toggle, accordion/modal toggle). NEVER call eval, Function, fetch, or use dangerouslySetInnerHTML.',
+    'Maintain strict SSR compatibility: NEVER access window, document, or localStorage during initial render.',
+    'Render EVERY field declared in contract.fields using exact props keys so every operational property visibly updates rendered DOM.',
+    'Mirror layout, colors, radii, spacing, and typography from task.layers via inline styles.',
+  ],
+  modifyExistingRules: [
+    'You are upgrading an existing component (action=modify_existing). Keep backward compatibility with all existing props, layout structure, and interactions from baseComponent.sourceCode.',
+    'Implement EVERY item in modifications (add_prop / update_style / add_variant / add_interaction) cleanly without breaking existing fields.',
+  ],
+} as const;
+
+export function formatProtocolSpecForPrompt(isModifyExisting: boolean): string {
+  const lines: string[] = [...COMPONENT_PROTOCOL_SPEC.rules];
+  if (isModifyExisting) lines.push(...COMPONENT_PROTOCOL_SPEC.modifyExistingRules);
+  return lines.join(' ');
+}
+
+export interface BaseComponentContext {
+  kind: 'published' | 'builtin';
+  type: string;
+  suggestedKey?: string;
+  nextVersion: number;
+  existingFields: DesignContract['fields'];
+  sourceCode?: string;
+}
+
+/**
+ * 按需读取待改造老组件的源码与字段契约（不可变版本策略：只读不覆写老文件）
+ */
+export function resolveBaseComponentContext(
+  baseMaterialType?: string,
+): BaseComponentContext | undefined {
+  if (!baseMaterialType) return undefined;
+
+  const pubMatch = /^design\.([A-Z][A-Za-z0-9]{0,63})@(\d+)$/.exec(baseMaterialType);
+  if (pubMatch) {
+    const key = pubMatch[1]!;
+    const ver = Number(pubMatch[2]!);
+    const pubFile = join(PUBLISHED_DIR, `${key}_v${ver}.tsx`);
+    const contract = getDesignContracts().find((c) => c.key === key && c.version === ver);
+    const sourceCode = existsSync(pubFile) ? readFileSync(pubFile, 'utf8') : undefined;
+    if (!contract && !sourceCode) return undefined;
+    return {
+      kind: 'published',
+      type: baseMaterialType,
+      suggestedKey: key,
+      nextVersion: ver + 1,
+      existingFields: contract?.fields ?? [],
+      sourceCode,
+    };
+  }
+
+  const manifest = materialRegistry.get(baseMaterialType);
+  if (!manifest) return undefined;
+  const defaults = manifest.defaultProps() as Record<string, unknown>;
+  const existingFields: DesignContract['fields'] = manifest.fields.map((f) => {
+    const rawDefault = defaults[f.key];
+    const mappedType: DesignContract['fields'][number]['type'] =
+      f.kind === 'number' || f.kind === 'timestamp'
+        ? 'number'
+        : f.kind === 'boolean'
+          ? 'boolean'
+          : f.kind === 'image'
+            ? 'image'
+            : f.kind === 'string-list' || f.kind === 'tabs-list'
+              ? 'list'
+              : 'text';
+    const sample: DesignContract['fields'][number]['sample'] =
+      mappedType === 'number'
+        ? typeof rawDefault === 'number'
+          ? rawDefault
+          : 0
+        : mappedType === 'boolean'
+          ? Boolean(rawDefault)
+          : mappedType === 'list'
+            ? Array.isArray(rawDefault)
+              ? rawDefault.map((x) =>
+                  typeof x === 'object' && x && 'label' in x
+                    ? String((x as { label: unknown }).label)
+                    : String(x),
+                )
+              : []
+            : typeof rawDefault === 'string'
+              ? rawDefault
+              : '';
+    return {
+      key: f.key,
+      label: f.label,
+      type: mappedType,
+      sample,
+      ...(f.aiDescription ? { helpText: f.aiDescription } : {}),
+    };
+  });
+  const builtinFile = join(MATERIALS_DIR, `${baseMaterialType}Material.tsx`);
+  return {
+    kind: 'builtin',
+    type: baseMaterialType,
+    nextVersion: 1,
+    existingFields,
+    sourceCode: existsSync(builtinFile) ? readFileSync(builtinFile, 'utf8') : undefined,
+  };
+}
 
 function sanitizePropKey(raw: string, fallbackIdx: number): string {
   const cleaned = raw.replace(/[^A-Za-z0-9]/g, '');
@@ -63,8 +175,14 @@ function sanitizePropKey(raw: string, fallbackIdx: number): string {
 
 export function buildContractFromTask(
   task: ComponentTask,
-  options?: { key?: string; version?: number },
+  options?: { key?: string; version?: number; baseContext?: BaseComponentContext },
 ): DesignContract {
+  const baseContext =
+    options?.baseContext ??
+    (task.action === 'modify_existing'
+      ? resolveBaseComponentContext(task.baseMaterialType)
+      : undefined);
+
   const usedKeys = new Set<string>();
   const uniqueKey = (raw: string, idx: number) => {
     const base = sanitizePropKey(raw, idx);
@@ -75,14 +193,116 @@ export function buildContractFromTask(
     return candidate;
   };
 
-  let contractFields: DesignContract['fields'] = [];
   const taskImages = task.layers
     .map((l) => l.image?.src || l.stack?.backgroundImage)
     .filter((src): src is string => Boolean(src));
   let imgCursor = 0;
+  const usedTextIndexes = new Set<number>();
 
-  if (task.suggestedProps?.length) {
-    const usedTextIndexes = new Set<number>();
+  const coercePropSample = (
+    mappedType: DesignContract['fields'][number]['type'],
+    rawSample: string,
+    textIndex?: number,
+  ): DesignContract['fields'][number]['sample'] => {
+    if (mappedType === 'number') {
+      const m = /-?\d+(?:\.\d+)?/.exec(rawSample.replace(/,/g, ''));
+      return m ? Number(m[0]) : 0;
+    }
+    if (mappedType === 'boolean') {
+      return /^true|1|yes$/i.test(rawSample.trim());
+    }
+    if (mappedType === 'list') {
+      const parts = rawSample
+        .split(/[\n,，、/|]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return parts.length > 0 ? parts : task.texts.slice(0, 6);
+    }
+    if (mappedType === 'image') {
+      return /^https?:\/\//i.test(rawSample)
+        ? rawSample
+        : taskImages[imgCursor++] || 'https://example.com/placeholder.png';
+    }
+    return rawSample || (textIndex !== undefined ? task.texts[textIndex]! : '');
+  };
+
+  const findTextIndex = (rawSample: string, mappedType: DesignContract['fields'][number]['type']) => {
+    if (!rawSample || (mappedType !== 'text' && mappedType !== 'number')) return undefined;
+    const exactIdx = task.texts.findIndex(
+      (t, idx) => !usedTextIndexes.has(idx) && t.trim() === rawSample.trim(),
+    );
+    if (exactIdx >= 0) {
+      usedTextIndexes.add(exactIdx);
+      return exactIdx;
+    }
+    const partialIdx = task.texts.findIndex(
+      (t, idx) =>
+        !usedTextIndexes.has(idx) &&
+        t.trim().length > 0 &&
+        (t.includes(rawSample.trim()) || rawSample.trim().includes(t.trim())),
+    );
+    if (partialIdx >= 0) {
+      usedTextIndexes.add(partialIdx);
+      return partialIdx;
+    }
+    return undefined;
+  };
+
+  let contractFields: DesignContract['fields'] = [];
+
+  // modify_existing 模式：优先完整保留老组件已有字段，再增量合并修改清单中的 add_prop 字段
+  if (task.action === 'modify_existing' && baseContext?.existingFields.length) {
+    for (const f of baseContext.existingFields) {
+      usedKeys.add(f.key);
+      contractFields.push({ ...f });
+    }
+    for (const [idx, mod] of (task.modifications ?? []).entries()) {
+      if (mod.kind !== 'add_prop' || !mod.targetProp) continue;
+      const normalizedKey = sanitizePropKey(mod.targetProp, idx);
+      if (usedKeys.has(normalizedKey)) continue;
+      usedKeys.add(normalizedKey);
+      const mappedType: DesignContract['fields'][number]['type'] =
+        mod.propType === 'image' ||
+        mod.propType === 'number' ||
+        mod.propType === 'boolean' ||
+        mod.propType === 'list'
+          ? mod.propType
+          : 'text';
+      const rawSample = mod.sample ?? '';
+      const textIndex = findTextIndex(rawSample, mappedType);
+      contractFields.push({
+        key: normalizedKey,
+        label: mod.label || mod.targetProp,
+        type: mappedType,
+        sample: coercePropSample(mappedType, rawSample, textIndex),
+        helpText: mod.description,
+        ...(textIndex !== undefined ? { textIndex } : {}),
+      });
+    }
+    for (const [i, prop] of (task.suggestedProps ?? []).entries()) {
+      const normalizedKey = sanitizePropKey(prop.key, i);
+      if (usedKeys.has(normalizedKey)) continue;
+      usedKeys.add(normalizedKey);
+      const mappedType: DesignContract['fields'][number]['type'] =
+        prop.type === 'image' ||
+        prop.type === 'number' ||
+        prop.type === 'boolean' ||
+        prop.type === 'list'
+          ? prop.type
+          : 'text';
+      const rawSample = prop.sample ?? '';
+      const textIndex = findTextIndex(rawSample, mappedType);
+      contractFields.push({
+        key: normalizedKey,
+        label: prop.label || prop.key,
+        type: mappedType,
+        sample: coercePropSample(mappedType, rawSample, textIndex),
+        ...(prop.helpText ? { helpText: prop.helpText } : {}),
+        ...(prop.required !== undefined ? { required: prop.required } : {}),
+        ...(textIndex !== undefined ? { textIndex } : {}),
+      });
+    }
+  } else if (task.suggestedProps?.length) {
     contractFields = task.suggestedProps.slice(0, 16).map((prop, i) => {
       const mappedType: DesignContract['fields'][number]['type'] =
         prop.type === 'image' ||
@@ -92,53 +312,14 @@ export function buildContractFromTask(
           ? prop.type
           : 'text';
       const rawSample = prop.sample ?? '';
-      let textIndex: number | undefined;
-      if (rawSample && (mappedType === 'text' || mappedType === 'number')) {
-        const exactIdx = task.texts.findIndex(
-          (t, idx) => !usedTextIndexes.has(idx) && t.trim() === rawSample.trim(),
-        );
-        if (exactIdx >= 0) {
-          textIndex = exactIdx;
-          usedTextIndexes.add(exactIdx);
-        } else {
-          const partialIdx = task.texts.findIndex(
-            (t, idx) =>
-              !usedTextIndexes.has(idx) &&
-              t.trim().length > 0 &&
-              (t.includes(rawSample.trim()) || rawSample.trim().includes(t.trim())),
-          );
-          if (partialIdx >= 0) {
-            textIndex = partialIdx;
-            usedTextIndexes.add(partialIdx);
-          }
-        }
-      }
-
-      let typedSample: DesignContract['fields'][number]['sample'];
-      if (mappedType === 'number') {
-        const m = /-?\d+(?:\.\d+)?/.exec(rawSample.replace(/,/g, ''));
-        typedSample = m ? Number(m[0]) : 0;
-      } else if (mappedType === 'boolean') {
-        typedSample = /^true|1|yes$/i.test(rawSample.trim());
-      } else if (mappedType === 'list') {
-        const parts = rawSample
-          .split(/[\n,，、/|]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        typedSample = parts.length > 0 ? parts : task.texts.slice(0, 6);
-      } else if (mappedType === 'image') {
-        typedSample = /^https?:\/\//i.test(rawSample)
-          ? rawSample
-          : taskImages[imgCursor++] || 'https://example.com/placeholder.png';
-      } else {
-        typedSample = rawSample || (textIndex !== undefined ? task.texts[textIndex]! : '');
-      }
-
+      const textIndex = findTextIndex(rawSample, mappedType);
       return {
         key: uniqueKey(prop.key, i),
         label: prop.label || prop.key,
         type: mappedType,
-        sample: typedSample,
+        sample: coercePropSample(mappedType, rawSample, textIndex),
+        ...(prop.helpText ? { helpText: prop.helpText } : {}),
+        ...(prop.required !== undefined ? { required: prop.required } : {}),
         ...(textIndex !== undefined ? { textIndex } : {}),
       };
     });
@@ -168,15 +349,20 @@ export function buildContractFromTask(
     contractFields = [...propFields, ...textFields];
   }
 
+  const modSummary = task.modifications?.length
+    ? ` [增量修改: ${task.modifications.map((m) => m.description).join('；')}]`
+    : '';
+
   return designContractSchema.parse({
     key:
       options?.key ||
+      (baseContext?.kind === 'published' ? baseContext.suggestedKey : undefined) ||
       task.componentName ||
       'Layer' + createHash('sha256').update(task.matchKey).digest('hex').slice(0, 12),
-    version: Number(options?.version ?? 1),
+    version: Number(options?.version ?? baseContext?.nextVersion ?? 1),
     title: task.name,
     matchKey: task.matchKey,
-    purpose: task.requirement || task.name,
+    purpose: (task.requirement || task.name) + modSummary,
     fields: contractFields.length
       ? contractFields
       : [{ key: 'title', label: '标题', type: 'text', sample: task.name }],
@@ -528,7 +714,11 @@ export class CodingAgentService {
   ): Promise<CodingGenerationResult> {
     const task = componentTaskSchema.parse(rawTask);
     const startedAt = Date.now();
-    const contract = buildContractFromTask(task, options);
+    const baseContext =
+      task.action === 'modify_existing'
+        ? resolveBaseComponentContext(task.baseMaterialType)
+        : undefined;
+    const contract = buildContractFromTask(task, { ...options, baseContext });
     mkdirSync(WORK_DIR, { recursive: true });
     mkdirSync(DRAFTS_DIR, { recursive: true });
 
@@ -550,13 +740,28 @@ export class CodingAgentService {
       })),
     };
 
+    const isModifyExisting = task.action === 'modify_existing';
+    const userPayload: Record<string, unknown> = {
+      protocolSpecVersion: COMPONENT_PROTOCOL_SPEC.version,
+      contract,
+      task: compactTask,
+    };
+    if (isModifyExisting && baseContext) {
+      userPayload.baseComponent = {
+        kind: baseContext.kind,
+        type: baseContext.type,
+        existingFields: baseContext.existingFields,
+        sourceCode: baseContext.sourceCode?.slice(0, 6000),
+      };
+      userPayload.modifications = task.modifications ?? [];
+    }
+
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
       {
         role: 'system',
-        content:
-          'Return JSON {"component":"function Component(props: Props): React.ReactElement { ... }"}. Supply exactly one complete function declaration. React and type Props are already imported or declared by the wrapper. Use React.useState for interactive state (e.g. search query, active tab, favorite toggle, expandable details). Faithfully mirror the layout, colors, radii, spacing, and typography from task.layers using inline styles. Render EVERY field in contract.fields from props using the exact manifest field keys so prop mutations reflect in rendered DOM. No imports, exports, eval, fetch, dangerouslySetInnerHTML, or window/document references during initial SSR render.',
+        content: formatProtocolSpecForPrompt(isModifyExisting),
       },
-      { role: 'user', content: JSON.stringify({ contract, task: compactTask }) },
+      { role: 'user', content: JSON.stringify(userPayload) },
     ];
 
     const traces: CodingAttemptTrace[] = [];

@@ -275,14 +275,29 @@ export class DesignController {
   }
 
   /**
-   * Agent 1：Figma 页面结构解析 → 互斥组件边界分割 → 已有组件库复用识别 + 同页复用聚类 + 约束护栏报告
+   * Agent 1：Figma 页面结构解析 → 互斥组件边界分割 → 已有组件库复用/改造 Diff 识别 + 同页复用聚类 + 约束护栏报告
+   * 兼容直接传入 DesignFrame 或 { frame: DesignFrame, prdContext?: string }
    */
   @Post('analyze')
   async analyze(@Body() body: unknown): Promise<DesignAnalysis> {
     const startedAt = Date.now();
-    const parsed = designFrameSchema.safeParse(body);
-    if (!parsed.success) throw new BadRequestException('设计节点格式无效');
-    const frame = parsed.data;
+    const wrappedBody = z
+      .object({
+        frame: designFrameSchema,
+        prdContext: z.string().max(4000).optional(),
+      })
+      .safeParse(body);
+    let frame: DesignFrame;
+    let prdContext: string | undefined;
+    if (wrappedBody.success) {
+      frame = wrappedBody.data.frame;
+      prdContext = wrappedBody.data.prdContext?.trim() || undefined;
+    } else {
+      const parsed = designFrameSchema.safeParse(body);
+      if (!parsed.success) throw new BadRequestException('设计节点格式无效');
+      frame = parsed.data;
+    }
+
     const byId = new Map(frame.layers.map((layer) => [layer.id, layer]));
     const layerOrder = new Map(frame.layers.map((layer, idx) => [layer.id, idx]));
     const parentOf = new Map<string, string>();
@@ -315,6 +330,17 @@ export class DesignController {
         for (const cid of l.children) stack.push(cid);
       }
       return out;
+    };
+
+    const isTextGrounded = (sample: string, subtreeJoined: string): boolean => {
+      const low = sample.trim().toLowerCase();
+      if (!low) return true;
+      if (subtreeJoined.includes(low)) return true;
+      const tokens = low
+        .split(/[\s,，、/|]+/)
+        .map((t) => t.replace(/[$¥()·]/g, '').trim())
+        .filter((t) => t.length >= 2);
+      return tokens.length > 0 && tokens.some((tok) => subtreeJoined.includes(tok));
     };
 
     const buildOutline = (layerId: string, depth = 0): Record<string, unknown> | null => {
@@ -393,6 +419,7 @@ export class DesignController {
       droppedOverlapCount: number,
       invalidCatalogFallbackCount: number,
       droppedHallucinatedPropsCount: number,
+      droppedHallucinatedModsCount = 0,
     ): Agent1GuardrailReport => {
       const groupCounts = new Map<string, number>();
       for (const c of kept) {
@@ -407,6 +434,7 @@ export class DesignController {
         droppedOverlapCount,
         invalidCatalogFallbackCount,
         droppedHallucinatedPropsCount,
+        droppedHallucinatedModsCount,
         matchedLibraryCount: kept.filter((c) => c.status === 'reuse_direct').length,
         modifyExistingCount: kept.filter((c) => c.status === 'modify_existing').length,
         reusableGroupCount,
@@ -456,6 +484,24 @@ export class DesignController {
             : isTabs
               ? 'TabsContainer'
               : undefined;
+        const extraTag =
+          isCountdown && texts.length >= 3
+            ? texts.find((t) => t.length <= 10 && !/\d{1,2}:\d{2}/.test(t) && t !== texts[0])
+            : undefined;
+        const modifications = extraTag
+          ? [
+              {
+                id: `mod_${layer.id}_badge`,
+                kind: 'add_prop' as const,
+                targetProp: 'badgeText',
+                label: '角标文案',
+                propType: 'text' as const,
+                sample: extraTag,
+                description: `老组件 Countdown 缺少角标字段，新增可选 badgeText 展示「${extraTag}」`,
+                breaking: false,
+              },
+            ]
+          : [];
         return {
           id: layer.id,
           canvasNodeId: canvasIdFor(layer.id),
@@ -469,13 +515,17 @@ export class DesignController {
                 ? 'business'
                 : 'layout',
           status: matchedMaterialType
-            ? 'reuse_direct'
+            ? modifications.length > 0
+              ? 'modify_existing'
+              : 'reuse_direct'
             : /status/i.test(layer.name)
               ? 'static_layout'
               : 'new_component',
           matchedMaterialType,
           reason: matchedMaterialType
-            ? `离线规则命中已有组件库 ${matchedMaterialType}（配置 LLM_API_KEY 后启用大模型语义拆解）。`
+            ? modifications.length > 0
+              ? `离线规则命中已有组件 ${matchedMaterialType}，检测到额外角标文案需增量扩展。`
+              : `离线规则命中已有组件库 ${matchedMaterialType}（配置 LLM_API_KEY 后启用大模型语义拆解）。`
             : '未配置 LLM_API_KEY，按图层结构自动划分出的区块组件。',
           interaction: '',
           props: texts.slice(0, 4).map((sample, idx) => ({
@@ -484,7 +534,7 @@ export class DesignController {
             type: 'text',
             sample,
           })),
-          modifications: [],
+          modifications,
         };
       });
       const { sorted, droppedRootOrMissingCount, droppedOverlapCount } = dedupeComponents(components);
@@ -499,6 +549,7 @@ export class DesignController {
           droppedOverlapCount,
           0,
           0,
+          0,
         ),
       });
     }
@@ -508,27 +559,56 @@ export class DesignController {
       .filter((c) => !c.type.startsWith('Design') && c.type !== 'PageRoot');
     const publishedContracts = getDesignContracts();
 
+    const existingFieldKeysByType = new Map<string, Set<string>>();
+    for (const c of catalog) {
+      existingFieldKeysByType.set(c.type, new Set(c.propsFields.map((f) => f.key)));
+    }
+    for (const c of publishedContracts) {
+      existingFieldKeysByType.set(
+        `design.${c.key}@${c.version}`,
+        new Set(c.fields.map((f) => f.key)),
+      );
+    }
+
     const systemPrompt = [
-      '你是一名资深前端架构师（Agent 1：Figma 页面结构拆解与复用识别 Agent），正在把一张 Figma 设计稿的图层树拆解为“互不重叠、边界清晰、可复用”的页面组件清单，供 Agent 2（编码 Agent）生成实际代码。',
+      '你是一名资深前端架构师（Agent 1：Figma 页面结构拆解、组件库 Diff 与复用评估 Agent），正在把一张 Figma 设计稿的图层树拆解为“互不重叠、边界清晰、可复用”的页面评估清单，供开发审核后派发给 Agent 2（编码 Agent）。',
       '请严格遵守以下规则：',
       '1. 只选择组件级容器节点（典型移动页面 4~12 个组件），例如：顶部状态栏、定位欢迎头、搜索筛选栏、分类标签栏、主推卡片、同构列表卡片、倒计时条、底部导航栏等。不要选根节点，不要选“Screen content”这种整页滚动大容器，也不要拆碎到单个文字或小图标。',
       '2. 严禁同时选中父节点和它的子节点，所有识别出的组件必须互斥不重叠。',
-      '3. 重点识别两类复用：',
-      '   (a) 复用已有组件库：对照 catalog 和 publishedDesignContracts，仅当现有组件库物料的功能与设计稿高度一致时，将 status 设为 "matched" 并填写对应的 matchedMaterialType（如 Banner / Countdown / TabsContainer / SectionContainer 或 design.<Key>@<v>）；',
-      '   (b) 同页同构复用：如果页面中存在多个结构相似的兄弟卡片（例如多个房源列表项、商品卡片），必须把它们分别列出来，并赋予完全相同的 componentName 和 reusableGroup！',
-      '4. 需要交互或独立业务封装且已有组件库无法满足时，将 status 设为 "new_component"；若只是系统状态栏、纯分割标题等无交互静态结构，将 status 设为 "static_layout"。',
-      '5. 为每个组件提炼真实可配置的 props（key 用英文小驼峰，label 用中文，type 选 text/image/color/number/boolean/list，sample 必须取自设计稿里的真实文案，不可凭空捏造）。',
-      '6. 只返回合法 JSON 对象：{"summary":"一句话总结页面结构、组件数量、已有组件库复用与需新开发项","components":[{"id":"图层id","componentName":"PascalCase英文名","title":"中文业务组件名","category":"navigation|interactive|business|layout","status":"matched|new_component|static_layout","matchedMaterialType":"可选","reusableGroup":"可选，同页复用组件填相同组名","reason":"一句话说明划分与复用判定理由","interaction":"交互行为说明（供编码 Agent 参考）","props":[{"key":"title","label":"标题","type":"text","sample":"原稿文案"}]}]}。',
+      '3. 对照 catalog（含 propsFields 字段清单）和 publishedDesignContracts（含 fields 字段清单），以及可选的 prdContext（活动玩法补充说明），严格按四态分类：',
+      '   (a) "reuse_direct"（直接复用，0开发）：老组件核心用途一致且现有字段能完全满足设计稿（和 prdContext），填写 matchedMaterialType，并在 propBindings 中给出映射到老组件真实字段名的预填值；',
+      '   (b) "modify_existing"（复用但需增量改造）：老组件核心用途一致，但设计稿多出 1~3 个老组件缺少的字段、样式变体或 prdContext 要求的交互变化；必须填写 matchedMaterialType，并在 modifications 数组中逐条列出原子修改项（不要重复提出老组件已有的字段，优先非破坏性新增 breaking: false）；',
+      '   (c) "new_component"（需新开发）：组件库无合适底座；若页面存在多个结构相似的兄弟卡片，必须分别列出并赋予完全相同的 componentName 和 reusableGroup；',
+      '   (d) "static_layout"（静态布局）：系统状态栏、纯分割标题等无交互静态块。',
+      '4. 为每个组件提炼真实可配置的 props（key 用英文小驼峰，label 用中文，helpText 用一句运营能看懂的大白话说明该属性展示在哪/怎么配，type 选 text/image/color/number/boolean/list，sample 必须取自设计稿里的真实文案，严禁凭空捏造）。',
+      '5. 只返回合法 JSON 对象：{"summary":"一句话总结页面结构、直接复用、需改造老组件与需新开发项","components":[{"id":"图层id","componentName":"PascalCase英文名","title":"中文业务组件名","category":"navigation|interactive|business|layout","status":"reuse_direct|modify_existing|new_component|static_layout","matchedMaterialType":"可选","reusableGroup":"可选，同页复用组件填相同组名","reason":"一句话说明划分与复用/改造判定理由","interaction":"交互行为说明","propBindings":{"已有字段key":"原稿提取值"},"modifications":[{"id":"mod_1","kind":"add_prop|update_style|add_variant|add_interaction","targetProp":"可选字段key","label":"可选中文名","propType":"text|image|color|number|boolean|list","sample":"可选原稿示例文案","description":"一句话修改说明","breaking":false}],"props":[{"key":"title","label":"标题","helpText":"面向运营的一句话配置说明","type":"text","sample":"原稿文案"}]}]}。',
     ].join('\n');
 
-    const userPayload = {
-      catalog: catalog.map((c) => ({ type: c.type, title: c.title, aiHint: c.aiHint })),
+    const userPayload: Record<string, unknown> = {
+      catalog: catalog.map((c) => ({
+        type: c.type,
+        title: c.title,
+        aiHint: c.aiHint,
+        propsFields: c.propsFields.map((f) => ({
+          key: f.key,
+          kind: f.kind,
+          required: f.required,
+          description: f.description,
+        })),
+      })),
       publishedDesignContracts: publishedContracts.map((c) => ({
         type: `design.${c.key}@${c.version}`,
         key: c.key,
         title: c.title,
         purpose: c.purpose,
+        fields: c.fields.map((f) => ({
+          key: f.key,
+          label: f.label,
+          type: f.type ?? 'text',
+          ...(f.helpText ? { helpText: f.helpText } : {}),
+        })),
       })),
+      ...(prdContext ? { prdContext } : {}),
       designTree: buildOutline(frame.root, 0),
     };
 
@@ -561,11 +641,12 @@ export class DesignController {
       choices?: Array<{ message?: { content?: string } }>;
     };
     const rawJson = JSON.parse(out.choices?.[0]?.message?.content || '{}');
+    const propTypeEnum = z.enum(['text', 'image', 'color', 'number', 'boolean', 'list']);
     const llmSchema = z.object({
       summary: z
         .string()
         .nullish()
-        .transform((v) => v || '已完成页面组件边界分割与复用识别'),
+        .transform((v) => v || '已完成页面组件边界分割与复用评估'),
       components: z
         .array(
           z.object({
@@ -595,14 +676,65 @@ export class DesignController {
               .string()
               .nullish()
               .transform((v) => v || ''),
+            propBindings: z
+              .record(z.unknown())
+              .nullish()
+              .transform((v) => v ?? undefined),
+            modifications: z
+              .array(
+                z.object({
+                  id: z
+                    .string()
+                    .nullish()
+                    .transform((v) => v || ''),
+                  kind: z
+                    .enum(['add_prop', 'update_style', 'add_variant', 'add_interaction'])
+                    .catch('add_prop'),
+                  targetProp: z
+                    .string()
+                    .nullish()
+                    .transform((v) => v || undefined),
+                  label: z
+                    .string()
+                    .nullish()
+                    .transform((v) => v || undefined),
+                  propType: propTypeEnum.nullish().transform((v) => v ?? undefined),
+                  sample: z
+                    .unknown()
+                    .optional()
+                    .transform((v) =>
+                      Array.isArray(v)
+                        ? v.map((x) => String(x)).join(', ')
+                        : v === null || v === undefined
+                          ? undefined
+                          : String(v),
+                    ),
+                  description: z
+                    .string()
+                    .nullish()
+                    .transform((v) => v || ''),
+                  breaking: z
+                    .boolean()
+                    .nullish()
+                    .transform((v) => Boolean(v)),
+                }),
+              )
+              .nullish()
+              .transform((v) => v ?? []),
             props: z
               .array(
                 z.object({
                   key: z.string().min(1),
                   label: z.string().min(1),
-                  type: z
-                    .enum(['text', 'image', 'color', 'number', 'boolean', 'list'])
-                    .catch('text'),
+                  helpText: z
+                    .string()
+                    .nullish()
+                    .transform((v) => v || undefined),
+                  required: z
+                    .boolean()
+                    .nullish()
+                    .transform((v) => (typeof v === 'boolean' ? v : undefined)),
+                  type: propTypeEnum.catch('text'),
                   sample: z
                     .unknown()
                     .optional()
@@ -622,13 +754,11 @@ export class DesignController {
         .default([]),
     });
     const llmOut = llmSchema.parse(rawJson);
-    const catalogTypes = new Set([
-      ...catalog.map((c) => c.type),
-      ...publishedContracts.map((c) => `design.${c.key}@${c.version}`),
-    ]);
+    const catalogTypes = new Set(existingFieldKeysByType.keys());
 
     let invalidCatalogFallbackCount = 0;
     let droppedHallucinatedPropsCount = 0;
+    let droppedHallucinatedModsCount = 0;
 
     const normalized: RecognizedComponent[] = llmOut.components.map((item) => {
       const wantsLibraryMatch =
@@ -640,27 +770,67 @@ export class DesignController {
       if (wantsLibraryMatch && !validMatch) {
         invalidCatalogFallbackCount++;
       }
+
       const subtreeTexts = collectTexts(item.id, 20);
       const subtreeJoined = subtreeTexts.join('\n').toLowerCase();
+
+      // 护栏 1：Props 示例文案 grounded 校验
       const groundedProps = item.props.filter((p) => {
         if (p.type === 'boolean' || p.type === 'image') return true;
         if (!p.sample.trim()) return true;
-        const low = p.sample.trim().toLowerCase();
-        if (subtreeJoined.includes(low)) return true;
-        const tokens = low
-          .split(/[\s,，、/|]+/)
-          .map((t) => t.replace(/[$¥()·]/g, '').trim())
-          .filter((t) => t.length >= 2);
-        const ok = tokens.length > 0 && tokens.some((tok) => subtreeJoined.includes(tok));
+        const ok = isTextGrounded(p.sample, subtreeJoined);
         if (!ok) droppedHallucinatedPropsCount++;
         return ok;
       });
+
+      // 护栏 2：修改清单三道确定性校验（白名单依赖、去重老组件已有字段、add_prop sample grounded 校验）
+      const existingKeys = validMatch
+        ? existingFieldKeysByType.get(item.matchedMaterialType!)
+        : undefined;
+      const filteredMods =
+        validMatch && item.status === 'modify_existing'
+          ? item.modifications
+              .map((m, idx) => ({
+                ...m,
+                id: m.id || `mod_${item.id}_${idx + 1}`,
+              }))
+              .filter((m) => {
+                if (!m.description.trim()) return false;
+                if (m.kind === 'add_prop' && m.targetProp && existingKeys?.has(m.targetProp)) {
+                  droppedHallucinatedModsCount++;
+                  return false;
+                }
+                if (
+                  m.kind === 'add_prop' &&
+                  m.sample &&
+                  m.propType !== 'boolean' &&
+                  m.propType !== 'image' &&
+                  !isTextGrounded(m.sample, subtreeJoined)
+                ) {
+                  droppedHallucinatedModsCount++;
+                  return false;
+                }
+                return true;
+              })
+          : [];
+
+      // 护栏 3：modify_existing 若经校验后无任何有效修改项，自动收敛为 reuse_direct
+      let finalStatus: RecognizedComponent['status'] = validMatch
+        ? item.status
+        : wantsLibraryMatch
+          ? 'new_component'
+          : item.status;
+      if (finalStatus === 'modify_existing' && filteredMods.length === 0) {
+        finalStatus = 'reuse_direct';
+      }
+
       return {
         ...item,
         props: groundedProps,
-        modifications: [],
+        modifications: finalStatus === 'modify_existing' ? filteredMods : [],
+        propBindings: finalStatus === 'reuse_direct' ? item.propBindings : undefined,
         canvasNodeId: canvasIdFor(item.id),
-        status: validMatch ? item.status : wantsLibraryMatch ? 'new_component' : item.status,
+        status: finalStatus,
         matchedMaterialType: validMatch ? item.matchedMaterialType : undefined,
       };
     });
@@ -678,6 +848,7 @@ export class DesignController {
         droppedOverlapCount,
         invalidCatalogFallbackCount,
         droppedHallucinatedPropsCount,
+        droppedHallucinatedModsCount,
       ),
     });
   }

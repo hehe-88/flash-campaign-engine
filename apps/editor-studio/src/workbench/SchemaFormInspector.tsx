@@ -436,6 +436,11 @@ export function SchemaFormInspector({
             )}
           </label>
           {renderFieldControl(field)}
+          {field.aiDescription && (
+            <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px', lineHeight: 1.4 }}>
+              {field.aiDescription}
+            </div>
+          )}
         </div>
       ))}
     </div>

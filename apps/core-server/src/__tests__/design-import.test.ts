@@ -306,4 +306,157 @@ describe('Figma Frame adapter', () => {
     expect(analyzed.components[0]?.canvasNodeId).toBe('fig:demo:2%3A113');
     expect(analyzed.components.filter((c) => c.reusableGroup === 'StayListItem')).toHaveLength(2);
   });
+
+  it('passes catalog propsFields & prdContext to Agent 1 and enforces modification guardrails', async () => {
+    const frame = readFigmaFrame('promo', {
+      type: 'FRAME',
+      id: '1:1',
+      name: 'Campaign Page',
+      width: 375,
+      height: 600,
+      children: [
+        {
+          type: 'FRAME',
+          id: '1:10',
+          name: 'Countdown Bar',
+          x: 0,
+          y: 0,
+          width: 375,
+          height: 60,
+          children: [
+            { type: 'TEXT', id: '1:11', characters: '距秒杀结束' },
+            { type: 'TEXT', id: '1:12', characters: '02:15:30' },
+            { type: 'TEXT', id: '1:13', characters: '限时特惠' },
+          ],
+        },
+        {
+          type: 'FRAME',
+          id: '1:20',
+          name: 'Hero Banner',
+          x: 0,
+          y: 70,
+          width: 375,
+          height: 180,
+          children: [{ type: 'TEXT', id: '1:21', characters: '夏日大促' }],
+        },
+      ],
+    });
+
+    vi.stubEnv('LLM_API_KEY', 'mock');
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                summary: '倒计时需新增角标，头图可直接复用',
+                components: [
+                  {
+                    id: '1:10',
+                    componentName: 'PromoCountdown',
+                    title: '带角标倒计时',
+                    category: 'interactive',
+                    status: 'modify_existing',
+                    matchedMaterialType: 'Countdown',
+                    reason: '老组件缺少角标文案',
+                    modifications: [
+                      {
+                        id: 'm1',
+                        kind: 'add_prop',
+                        targetProp: 'badgeText',
+                        label: '角标文案',
+                        propType: 'text',
+                        sample: '限时特惠',
+                        description: '新增可选角标 badgeText',
+                        breaking: false,
+                      },
+                      {
+                        id: 'm_dup',
+                        kind: 'add_prop',
+                        targetProp: 'prefixText', // Countdown 已有该字段，应被护栏剔除
+                        label: '前缀文案',
+                        propType: 'text',
+                        sample: '距秒杀结束',
+                        description: '重复添加已有字段',
+                        breaking: false,
+                      },
+                      {
+                        id: 'm_hallucinated',
+                        kind: 'add_prop',
+                        targetProp: 'ghostTag',
+                        label: '幻觉标签',
+                        propType: 'text',
+                        sample: '原稿里完全不存在的文案XYZ', // 应被 grounded 护栏剔除
+                        description: '幻觉新增字段',
+                        breaking: false,
+                      },
+                    ],
+                    props: [
+                      {
+                        key: 'badgeText',
+                        label: '角标文案',
+                        helpText: '展示在倒计时右侧的促销标签',
+                        type: 'text',
+                        sample: '限时特惠',
+                      },
+                    ],
+                  },
+                  {
+                    id: '1:20',
+                    componentName: 'HeroBanner',
+                    title: '活动头图',
+                    category: 'business',
+                    status: 'modify_existing',
+                    matchedMaterialType: 'Banner',
+                    reason: '测试全部修改项被过滤后自动收敛为 reuse_direct',
+                    modifications: [
+                      {
+                        id: 'm_invalid',
+                        kind: 'add_prop',
+                        targetProp: 'imageUrl', // Banner 已有该字段
+                        description: '冗余字段',
+                      },
+                    ],
+                    props: [],
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const analyzed = await new DesignController().analyze({
+      frame,
+      prdContext: '倒计时右侧新增限时特惠角标，点击不跳转',
+    });
+
+    // 验证发送给模型的 payload 中包含组件库字段清单 propsFields 和 prdContext
+    const reqInit = fetchMock.mock.calls[0]?.[1] as { body: string };
+    const sentBody = JSON.parse(reqInit.body) as { messages: Array<{ content: string }> };
+    const userMsg = JSON.parse(sentBody.messages[1]!.content) as {
+      prdContext?: string;
+      catalog: Array<{ type: string; propsFields: Array<{ key: string }> }>;
+    };
+    expect(userMsg.prdContext).toContain('限时特惠');
+    const countdownMeta = userMsg.catalog.find((c) => c.type === 'Countdown');
+    expect(countdownMeta?.propsFields.some((f) => f.key === 'prefixText')).toBe(true);
+
+    // 验证护栏结果：1:10 保留 1 条合法修改项，1:20 因修改项全部被过滤自动收敛为 reuse_direct
+    const countdownComp = analyzed.components.find((c) => c.id === '1:10');
+    expect(countdownComp?.status).toBe('modify_existing');
+    expect(countdownComp?.modifications).toHaveLength(1);
+    expect(countdownComp?.modifications[0]?.targetProp).toBe('badgeText');
+    expect(countdownComp?.props[0]?.helpText).toContain('促销标签');
+
+    const bannerComp = analyzed.components.find((c) => c.id === '1:20');
+    expect(bannerComp?.status).toBe('reuse_direct');
+    expect(bannerComp?.modifications).toEqual([]);
+
+    expect(analyzed.guardrails?.droppedHallucinatedModsCount).toBe(3);
+    expect(analyzed.guardrails?.modifyExistingCount).toBe(1);
+    expect(analyzed.guardrails?.matchedLibraryCount).toBe(1);
+  });
 });

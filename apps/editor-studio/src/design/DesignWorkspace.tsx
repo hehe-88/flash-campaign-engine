@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } fro
 import { useStore } from 'zustand';
 import {
   PageSchema,
+  buildDevWorkPlanFromAnalysis,
   codingGenerationResultSchema,
   designAnalysisSchema,
   designFrameSchema,
@@ -19,6 +20,7 @@ import {
   type DesignFrame,
   type PageData,
   type RecognizedComponent,
+  type RecognizedComponentStatus,
   type SuggestedMaterial,
 } from '@flash/schema-protocol';
 import {
@@ -48,6 +50,8 @@ interface WorkspaceMeta {
   analysis: DesignAnalysis | null;
   frame: DesignFrame | null;
   requirementsById: Record<string, string>;
+  prdContext?: string;
+  disabledModIds?: Record<string, string[]>;
 }
 
 interface PageListItem {
@@ -71,6 +75,8 @@ const EMPTY_META: WorkspaceMeta = {
   analysis: null,
   frame: null,
   requirementsById: {},
+  prdContext: '',
+  disabledModIds: {},
 };
 
 function parseServerMeta(raw: unknown): WorkspaceMeta {
@@ -85,6 +91,11 @@ function parseServerMeta(raw: unknown): WorkspaceMeta {
     requirementsById:
       parsed.requirementsById && typeof parsed.requirementsById === 'object'
         ? parsed.requirementsById
+        : {},
+    prdContext: typeof parsed.prdContext === 'string' ? parsed.prdContext : '',
+    disabledModIds:
+      parsed.disabledModIds && typeof parsed.disabledModIds === 'object'
+        ? parsed.disabledModIds
         : {},
   };
 }
@@ -312,10 +323,18 @@ function sanitizeComponentKey(raw: string): string {
   return /^[A-Z]/.test(cleaned) ? cleaned.slice(0, 64) : ('C' + cleaned).slice(0, 64);
 }
 
+const MOD_KIND_LABEL: Record<string, string> = {
+  add_prop: '新增字段',
+  update_style: '样式调整',
+  add_variant: '新增状态',
+  add_interaction: '交互改动',
+};
+
 function buildTaskForRecognized(
   comp: RecognizedComponent,
   frame: DesignFrame | null,
   requirementText: string,
+  disabledModIds: string[] = [],
 ): ComponentTask {
   const byId = frame ? new Map(frame.layers.map((l) => [l.id, l])) : null;
   const layer = byId?.get(comp.id);
@@ -325,6 +344,8 @@ function buildTaskForRecognized(
   const matchKey = comp.reusableGroup
     ? `${fileKey}:group:${comp.reusableGroup}`
     : base?.matchKey ?? `${fileKey}:node:${comp.id}`;
+  const isModify = comp.status === 'modify_existing' && Boolean(comp.matchedMaterialType);
+  const activeMods = (comp.modifications ?? []).filter((m) => !disabledModIds.includes(m.id));
   return {
     fileKey,
     nodeId: comp.id,
@@ -332,6 +353,8 @@ function buildTaskForRecognized(
     name: comp.title,
     componentName,
     reusableGroup: comp.reusableGroup,
+    action: isModify ? 'modify_existing' : 'create_new',
+    ...(isModify ? { baseMaterialType: comp.matchedMaterialType, modifications: activeMods } : {}),
     texts: base?.texts ?? comp.props.map((p) => p.sample).filter(Boolean),
     properties: base?.properties ?? {},
     requirement: requirementText || comp.interaction || comp.reason,
@@ -370,6 +393,8 @@ export function DesignWorkspace() {
   const [useModelMatch, setUseModelMatch] = useState(false);
   const [busy, setBusy] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [workPlanOpen, setWorkPlanOpen] = useState(false);
+  const [batchGenerating, setBatchGenerating] = useState(false);
   const [generatingKey, setGeneratingKey] = useState<string | null>(null);
   const [publishingKey, setPublishingKey] = useState<string | null>(null);
   const [codingResults, setCodingResults] = useState<Record<string, CodingGenerationResult>>({});
@@ -606,16 +631,22 @@ export function DesignWorkspace() {
     targetSlug?: string | null,
   ) {
     setAnalyzing(true);
-    setNotice('正在识别组件…');
+    setNotice('正在识别组件与对比组件库…');
     try {
       const lightweight = stripInlineAssets(targetFrame);
-      const raw = await requestJson('/design/analyze', { method: 'POST', body: lightweight });
+      const prdContext = meta.prdContext?.trim() || undefined;
+      const raw = await requestJson('/design/analyze', {
+        method: 'POST',
+        body: prdContext ? { frame: lightweight, prdContext } : lightweight,
+      });
       const result = designAnalysisSchema.parse(raw);
       const nextMeta: WorkspaceMeta = {
         nodeNames: nextNames,
         analysis: result,
         frame: lightweight,
         requirementsById: meta.requirementsById,
+        prdContext: meta.prdContext ?? '',
+        disabledModIds: {},
       };
       setMeta(nextMeta);
       if (result.components[0] && store.getState().schema.nodes[result.components[0].canvasNodeId]) {
@@ -696,13 +727,74 @@ export function DesignWorkspace() {
     return meta.requirementsById[id] ?? fallback;
   }
 
+  function setRequirement(id: string, value: string) {
+    setMeta((prev) => ({
+      ...prev,
+      requirementsById: { ...prev.requirementsById, [id]: value },
+    }));
+    setDirty(true);
+  }
+
+  function updateRecognizedComponent(
+    canvasNodeId: string,
+    patch: Partial<RecognizedComponent>,
+  ) {
+    setMeta((prev) => {
+      if (!prev.analysis) return prev;
+      return {
+        ...prev,
+        analysis: {
+          ...prev.analysis,
+          components: prev.analysis.components.map((c) =>
+            c.canvasNodeId === canvasNodeId ? { ...c, ...patch } : c,
+          ),
+        },
+      };
+    });
+    setDirty(true);
+  }
+
+  function toggleModificationEnabled(canvasNodeId: string, modId: string) {
+    setMeta((prev) => {
+      const cur = prev.disabledModIds?.[canvasNodeId] ?? [];
+      const next = cur.includes(modId) ? cur.filter((x) => x !== modId) : [...cur, modId];
+      return {
+        ...prev,
+        disabledModIds: { ...(prev.disabledModIds ?? {}), [canvasNodeId]: next },
+      };
+    });
+    setDirty(true);
+  }
+
+  const workPlan = useMemo(() => {
+    if (!meta.analysis) return null;
+    const filteredAnalysis: DesignAnalysis = {
+      ...meta.analysis,
+      components: meta.analysis.components.map((c) => {
+        const disabled = meta.disabledModIds?.[c.canvasNodeId] ?? [];
+        const customReq = meta.requirementsById[c.canvasNodeId];
+        return {
+          ...c,
+          ...(customReq ? { interaction: customReq } : {}),
+          modifications: (c.modifications ?? []).filter((m) => !disabled.includes(m.id)),
+        };
+      }),
+    };
+    return buildDevWorkPlanFromAnalysis(filteredAnalysis, currentSlug ?? undefined);
+  }, [meta.analysis, meta.disabledModIds, meta.requirementsById, currentSlug]);
+
   async function handleRunAgent2Coding(comp: RecognizedComponent, template?: string) {
     if (generatingKey) return;
     const reqText = getRequirement(comp.canvasNodeId, comp.interaction);
-    const payload = buildTaskForRecognized(comp, meta.frame, reqText);
+    const disabledMods = meta.disabledModIds?.[comp.canvasNodeId] ?? [];
+    const payload = buildTaskForRecognized(comp, meta.frame, reqText, disabledMods);
     const compKey = payload.componentName || sanitizeComponentKey(comp.componentName);
     setGeneratingKey(comp.canvasNodeId);
-    setNotice(`正在生成 ${compKey}…`);
+    setNotice(
+      payload.action === 'modify_existing'
+        ? `正在增量改造 ${payload.baseMaterialType} → ${compKey}…`
+        : `正在生成 ${compKey}…`,
+    );
     try {
       const raw = await requestJson('/design/generate', {
         method: 'POST',
@@ -710,11 +802,31 @@ export function DesignWorkspace() {
       });
       const result = codingGenerationResultSchema.parse(raw);
       setCodingResults((prev) => ({ ...prev, [comp.canvasNodeId]: result }));
-      setNotice(`已生成 ${compKey}。`);
+      setNotice(`已生成 ${result.key} (v${result.contract.version})。`);
     } catch (err) {
       setNotice('生成失败：' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setGeneratingKey(null);
+    }
+  }
+
+  async function handleBatchRunWorkPlan(template?: string) {
+    if (!workPlan || batchGenerating || generatingKey) return;
+    const tasks = workPlan.devTasks;
+    if (!tasks.length) return;
+    setBatchGenerating(true);
+    let okCount = 0;
+    try {
+      for (const item of tasks) {
+        const firstNodeId = item.targetCanvasNodeIds[0];
+        const comp = firstNodeId ? compByCanvasId.get(firstNodeId) : undefined;
+        if (!comp) continue;
+        await handleRunAgent2Coding(comp, template);
+        okCount++;
+      }
+      setNotice(`工作单批量派发完成（${okCount}/${tasks.length}）。`);
+    } finally {
+      setBatchGenerating(false);
     }
   }
 
@@ -894,6 +1006,14 @@ export function DesignWorkspace() {
         <div className="design-topbar-right">
           {hasPage && tab !== 'evals' && (
             <>
+              {workPlan && (
+                <button
+                  className="design-btn-agent"
+                  onClick={() => setWorkPlanOpen(true)}
+                >
+                  工作单 ({workPlan.devTasks.length})
+                </button>
+              )}
               <button
                 disabled={saving || (!dirty && Boolean(currentSlug))}
                 onClick={() =>
@@ -1185,6 +1305,122 @@ export function DesignWorkspace() {
                       ? ` · ${selectedGroupMembers.length} 处`
                       : ''}
                   </div>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                    <select
+                      aria-label="组件处理策略"
+                      value={selectedComp.status}
+                      onChange={(e) => {
+                        const nextStatus = e.target.value as RecognizedComponentStatus;
+                        const fallbackBase =
+                          selectedComp.matchedMaterialType ||
+                          builtinCatalog[0]?.type ||
+                          (publishedCatalog[0]
+                            ? `design.${publishedCatalog[0].key}@${publishedCatalog[0].version}`
+                            : undefined);
+                        updateRecognizedComponent(selectedComp.canvasNodeId, {
+                          status: nextStatus,
+                          matchedMaterialType:
+                            nextStatus === 'reuse_direct' || nextStatus === 'modify_existing'
+                              ? fallbackBase
+                              : undefined,
+                        });
+                      }}
+                      style={{ fontSize: 12, padding: '4px 6px', borderRadius: 6 }}
+                    >
+                      <option value="reuse_direct">直接复用 (0开发)</option>
+                      <option value="modify_existing">增量改造老组件</option>
+                      <option value="new_component">全新开发</option>
+                      <option value="static_layout">静态布局</option>
+                    </select>
+                    {(selectedComp.status === 'reuse_direct' ||
+                      selectedComp.status === 'modify_existing') && (
+                      <select
+                        aria-label="基准老组件"
+                        value={selectedComp.matchedMaterialType ?? ''}
+                        onChange={(e) =>
+                          updateRecognizedComponent(selectedComp.canvasNodeId, {
+                            matchedMaterialType: e.target.value || undefined,
+                          })
+                        }
+                        style={{ fontSize: 12, padding: '4px 6px', borderRadius: 6, flex: 1 }}
+                      >
+                        {builtinCatalog.map((c) => (
+                          <option key={c.type} value={c.type}>
+                            内置: {c.title} ({c.type})
+                          </option>
+                        ))}
+                        {publishedCatalog.map((c) => {
+                          const t = `design.${c.key}@${c.version}`;
+                          return (
+                            <option key={t} value={t}>
+                              已发布: {c.title} ({t})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+                  </div>
+                </div>
+
+                {selectedComp.status === 'modify_existing' &&
+                  selectedComp.modifications &&
+                  selectedComp.modifications.length > 0 && (
+                    <div className="design-spec-card">
+                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+                        修改清单（勾选生效）
+                      </div>
+                      {selectedComp.modifications.map((m) => {
+                        const disabled = (
+                          meta.disabledModIds?.[selectedComp.canvasNodeId] ?? []
+                        ).includes(m.id);
+                        return (
+                          <label
+                            key={m.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'flex-start',
+                              gap: 6,
+                              fontSize: 12,
+                              marginBottom: 6,
+                              opacity: disabled ? 0.5 : 1,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={!disabled}
+                              onChange={() =>
+                                toggleModificationEnabled(selectedComp.canvasNodeId, m.id)
+                              }
+                            />
+                            <span>
+                              <span className="design-badge is-dev" style={{ marginRight: 4 }}>
+                                {MOD_KIND_LABEL[m.kind] ?? m.kind}
+                              </span>
+                              {m.targetProp ? <code>{m.targetProp}</code> : null}{' '}
+                              {m.description}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                <div style={{ marginBottom: 10 }}>
+                  <label
+                    htmlFor="dev-requirement-input"
+                    style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}
+                  >
+                    研发交互 / 改造约束（交给 Agent 2）
+                  </label>
+                  <textarea
+                    id="dev-requirement-input"
+                    rows={2}
+                    value={getRequirement(selectedComp.canvasNodeId, selectedComp.interaction)}
+                    onChange={(e) => setRequirement(selectedComp.canvasNodeId, e.target.value)}
+                    placeholder="补充点击交互、状态切换或改造要求…"
+                    style={{ width: '100%', fontSize: 12, padding: 6, borderRadius: 6 }}
+                  />
                 </div>
 
                 {selectedComp.props.length > 0 ? (
@@ -1202,6 +1438,11 @@ export function DesignWorkspace() {
                           <td>
                             {p.label}
                             <div className="design-comp-code">{p.key}</div>
+                            {p.helpText && (
+                              <div style={{ fontSize: 10, color: '#64748b', marginTop: 2 }}>
+                                {p.helpText}
+                              </div>
+                            )}
                           </td>
                           <td>{PROP_TYPE_LABEL[p.type] ?? p.type}</td>
                           <td>{p.sample || '—'}</td>
@@ -1221,9 +1462,11 @@ export function DesignWorkspace() {
                   >
                     {generatingKey === selectedComp.canvasNodeId
                       ? '生成中…'
-                      : selectedDraft
-                        ? '重新生成'
-                        : '生成代码'}
+                      : selectedComp.status === 'modify_existing'
+                        ? '增量改造代码'
+                        : selectedDraft
+                          ? '重新生成'
+                          : '生成代码'}
                   </button>
                   <button
                     disabled={Boolean(generatingKey)}
@@ -1237,7 +1480,13 @@ export function DesignWorkspace() {
                         selectedComp.canvasNodeId,
                         selectedComp.interaction,
                       );
-                      const payload = buildTaskForRecognized(selectedComp, meta.frame, reqText);
+                      const disabledMods = meta.disabledModIds?.[selectedComp.canvasNodeId] ?? [];
+                      const payload = buildTaskForRecognized(
+                        selectedComp,
+                        meta.frame,
+                        reqText,
+                        disabledMods,
+                      );
                       downloadJson(`${payload.componentName || 'Component'}.task.json`, payload);
                     }}
                   >
@@ -1419,6 +1668,138 @@ export function DesignWorkspace() {
                 }}
               >
                 导入
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {workPlanOpen && workPlan && (
+        <div
+          className="design-modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setWorkPlanOpen(false);
+          }}
+        >
+          <div
+            className="design-modal"
+            role="dialog"
+            aria-label="开发确认工作单"
+            style={{ maxWidth: 640, width: '92vw' }}
+          >
+            <div className="design-modal-head">
+              <h2>开发确认工作单（DevWorkPlan）</h2>
+              <button onClick={() => setWorkPlanOpen(false)}>关闭</button>
+            </div>
+            <div className="design-spec-meta" style={{ marginBottom: 12 }}>
+              直接复用 {workPlan.directReuseItems.length} 处（0 开发） · 需改造/新开发去重任务{' '}
+              {workPlan.devTasks.length} 项
+            </div>
+
+            {workPlan.directReuseItems.length > 0 && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+                  直接复用（运营可直配）
+                </div>
+                {workPlan.directReuseItems.map((item) => (
+                  <div
+                    key={item.canvasNodeId}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontSize: 12,
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      background: '#f8fafc',
+                      marginBottom: 4,
+                    }}
+                  >
+                    <span>{item.title}</span>
+                    <span className="design-badge is-matched">{item.materialType}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+              研发任务清单（同构组件已自动合并）
+            </div>
+            {workPlan.devTasks.length === 0 ? (
+              <p className="design-panel-sub">本页暂无需要开发或改造的组件。</p>
+            ) : (
+              <div style={{ maxHeight: 300, overflowY: 'auto', marginBottom: 12 }}>
+                {workPlan.devTasks.map((t) => {
+                  const firstNodeId = t.targetCanvasNodeIds[0]!;
+                  const comp = compByCanvasId.get(firstNodeId);
+                  return (
+                    <div key={t.taskId} className="design-spec-card" style={{ marginBottom: 8 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                      >
+                        <div>
+                          <strong>{t.title}</strong> <code>{t.componentName}</code>
+                          {t.targetCanvasNodeIds.length > 1 && (
+                            <span className="design-comp-code">
+                              {' '}
+                              · 回填 ×{t.targetCanvasNodeIds.length}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`design-badge ${t.action === 'modify_existing' ? 'is-dev' : 'is-new'}`}
+                        >
+                          {t.action === 'modify_existing'
+                            ? `改造 ${t.baseMaterialType}`
+                            : '新开发'}
+                        </span>
+                      </div>
+                      {t.approvedModifications.length > 0 && (
+                        <div className="design-comp-code" style={{ marginTop: 4 }}>
+                          修改项：{t.approvedModifications.map((m) => m.description).join('；')}
+                        </div>
+                      )}
+                      {comp && (
+                        <div className="design-row-actions" style={{ marginTop: 6 }}>
+                          <button
+                            className="design-btn-agent"
+                            disabled={Boolean(generatingKey) || batchGenerating}
+                            onClick={() => void handleRunAgent2Coding(comp)}
+                          >
+                            {generatingKey === comp.canvasNodeId ? '生成中…' : '派发 Agent 2'}
+                          </button>
+                          <button
+                            disabled={Boolean(generatingKey) || batchGenerating}
+                            onClick={() => void handleRunAgent2Coding(comp, 'details')}
+                          >
+                            离线演练
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="design-row-actions">
+              <button
+                className="design-btn-agent"
+                disabled={!workPlan.devTasks.length || batchGenerating || Boolean(generatingKey)}
+                onClick={() => void handleBatchRunWorkPlan()}
+              >
+                {batchGenerating ? '批量生成中…' : '一键派发全部待开发任务'}
+              </button>
+              <button
+                onClick={() =>
+                  downloadJson(`${currentSlug || 'page'}.work-plan.json`, workPlan)
+                }
+              >
+                导出工作单 JSON
               </button>
             </div>
           </div>

@@ -51,18 +51,19 @@ function schemaForFieldType(fieldType: DesignContract['fields'][number]['type'])
 }
 
 function inspectorSpecForField(f: DesignContract['fields'][number]) {
+  const desc = f.helpText ? { aiDescription: f.helpText } : {};
   switch (f.type) {
     case 'number':
-      return { key: f.key, label: f.label, kind: 'number' as const };
+      return { key: f.key, label: f.label, kind: 'number' as const, ...desc };
     case 'boolean':
-      return { key: f.key, label: f.label, kind: 'boolean' as const };
+      return { key: f.key, label: f.label, kind: 'boolean' as const, ...desc };
     case 'image':
-      return { key: f.key, label: f.label, kind: 'image' as const };
+      return { key: f.key, label: f.label, kind: 'image' as const, ...desc };
     case 'list':
-      return { key: f.key, label: f.label, kind: 'string-list' as const };
+      return { key: f.key, label: f.label, kind: 'string-list' as const, ...desc };
     case 'text':
     default:
-      return { key: f.key, label: f.label, kind: 'text' as const };
+      return { key: f.key, label: f.label, kind: 'text' as const, ...desc };
   }
 }
 
