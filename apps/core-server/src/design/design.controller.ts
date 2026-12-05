@@ -4,15 +4,20 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
   Inject,
   Module,
+  NotFoundException,
   Optional,
+  Param,
   Post,
+  Req,
   ServiceUnavailableException,
+  Sse,
   UseGuards,
-  type CanActivate,
-  type ExecutionContext,
+  type MessageEvent,
 } from '@nestjs/common';
+import { Observable } from 'rxjs';
 import {
   componentTaskSchema,
   designAnalysisSchema,
@@ -23,15 +28,31 @@ import {
   taskForLayer,
   z,
   type Agent1GuardrailReport,
+  type CodingJobProgressEvent,
   type DesignAnalysis,
+  type DesignContract,
   type DesignFrame,
   type DesignLayer,
   type RecognizedComponent,
 } from '@flash/schema-protocol';
 import { getDesignContracts } from '@flash/ui-materials';
 import { AssetStorageService } from '../assets/asset-storage.service.js';
+import { AuthRbacGuard, Roles, type AuthenticatedRequest } from '../auth/auth.guard.js';
 import { EvalsService } from '../evals/evals.service.js';
+import {
+  CACHE_SERVICE_PORT,
+  CODING_JOB_DISPATCHER_PORT,
+  CODING_JOB_REPOSITORY_PORT,
+  LocalMaterialRegistryRepository,
+  MATERIAL_REGISTRY_PORT,
+  MemoryCacheService,
+  type ICacheService,
+  type ICodingJobDispatcher,
+  type ICodingJobRepository,
+  type IMaterialRegistryRepository,
+} from '../ports/index.js';
 import { CodingAgentService } from './coding-agent.service.js';
+import { GitPrService } from './git-pr.service.js';
 
 export function parseFrameLink(input: string) {
   let url: URL;
@@ -61,45 +82,159 @@ export function parseFrameLink(input: string) {
   return { key: path[3] ?? path[2]!, id };
 }
 
-class LocalDesignAccess implements CanActivate {
-  canActivate(context: ExecutionContext): boolean {
-    const req = context
-      .switchToHttp()
-      .getRequest<{ socket: { remoteAddress?: string }; headers: { origin?: string } }>();
-    const loopback = (host: string) =>
-      ['localhost', '127.0.0.1', '::1', '[::1]', '::ffff:127.0.0.1'].includes(host);
-    if (!loopback(req.socket.remoteAddress ?? '')) return false;
-    if (!req.headers.origin) return true;
-    try {
-      return loopback(new URL(req.headers.origin).hostname);
-    } catch {
-      return false;
-    }
-  }
-}
-
-@UseGuards(LocalDesignAccess)
+@UseGuards(AuthRbacGuard)
+@Roles('ops', 'developer', 'admin')
 @Controller('api/design')
 export class DesignController {
-  private readonly figmaCache = new Map<string, { frame: DesignFrame; expiresAt: number }>();
+  private readonly cache: ICacheService;
+  private readonly materialRepo: IMaterialRegistryRepository;
 
   constructor(
     @Optional() @Inject(AssetStorageService) private readonly assetStorage?: AssetStorageService,
     @Optional() @Inject(CodingAgentService) private readonly codingAgent?: CodingAgentService,
     @Optional() @Inject(EvalsService) private readonly evalsService?: EvalsService,
-  ) {}
+    @Optional() @Inject(CACHE_SERVICE_PORT) cache?: ICacheService,
+    @Optional() @Inject(MATERIAL_REGISTRY_PORT) materialRepo?: IMaterialRegistryRepository,
+    @Optional() @Inject(CODING_JOB_REPOSITORY_PORT) private readonly jobRepo?: ICodingJobRepository,
+    @Optional()
+    @Inject(CODING_JOB_DISPATCHER_PORT)
+    private readonly jobDispatcher?: ICodingJobDispatcher,
+    @Optional() @Inject(GitPrService) private readonly gitPrService?: GitPrService,
+  ) {
+    this.cache = cache ?? new MemoryCacheService();
+    this.materialRepo = materialRepo ?? new LocalMaterialRegistryRepository();
+  }
+
+  private async getPublishedContractsForCatalog(queryText?: string): Promise<DesignContract[]> {
+    const staticContracts = getDesignContracts();
+    const remoteAll = await this.materialRepo.listVersions({ status: 'published' });
+    const selectedRemote =
+      remoteAll.length >= 50 && queryText
+        ? await this.materialRepo.searchSimilarPublished(queryText, 15)
+        : remoteAll;
+
+    const merged = new Map<string, DesignContract>();
+    for (const c of staticContracts) {
+      merged.set(`design.${c.key}@${c.version}`, c);
+    }
+    for (const r of selectedRemote) {
+      merged.set(r.type, r.manifest);
+    }
+    return [...merged.values()];
+  }
 
   @Get('library')
   library() {
-    return (this.codingAgent ?? new CodingAgentService()).listLibrary();
+    return (this.codingAgent ?? new CodingAgentService()).listLibraryAsync();
+  }
+
+  /**
+   * 批量解析页面引用的远程组件元数据与 CDN Bundle URL（供前端 RemoteMaterialLoader 使用）
+   */
+  @Post('materials/resolve')
+  async resolveMaterials(@Body() body: { types?: unknown }) {
+    const types = Array.isArray(body?.types)
+      ? body.types.filter((t): t is string => typeof t === 'string' && t.startsWith('design.'))
+      : [];
+    const materials = await this.materialRepo.getVersionsByTypes(types);
+    return { materials };
+  }
+
+  @Get('jobs')
+  async listJobs() {
+    if (!this.jobRepo) return [];
+    return this.jobRepo.listJobs(50);
+  }
+
+  @Get('jobs/:jobId')
+  async getJob(@Param('jobId') jobId: string) {
+    if (!this.jobRepo) {
+      throw new ServiceUnavailableException('未配置异步任务存储');
+    }
+    const job = await this.jobRepo.getJob(jobId);
+    if (!job) throw new NotFoundException(`未找到任务 ${jobId}`);
+    return job;
+  }
+
+  /**
+   * 异步 Coding / Publish 任务 SSE 实时进度流
+   */
+  @Sse('jobs/:jobId/events')
+  streamJobEvents(@Param('jobId') jobId: string): Observable<MessageEvent> {
+    return new Observable<MessageEvent>((subscriber) => {
+      let unsubscribe: (() => void) | undefined;
+
+      void (async () => {
+        if (this.jobRepo) {
+          const current = await this.jobRepo.getJob(jobId);
+          if (current) {
+            const snapshot: CodingJobProgressEvent = {
+              jobId: current.id,
+              status: current.status,
+              stage: current.stage,
+              attempt: current.attempts,
+              message:
+                current.errorMessage ??
+                (current.status === 'succeeded'
+                  ? '任务已完成'
+                  : current.status === 'failed'
+                    ? '任务执行失败'
+                    : `当前阶段: ${current.stage}`),
+              timestamp: current.updatedAt,
+              ...(current.resultVersionId ? { resultVersionId: current.resultVersionId } : {}),
+            };
+            subscriber.next({ data: snapshot });
+            if (current.status === 'succeeded' || current.status === 'failed') {
+              subscriber.complete();
+              return;
+            }
+          }
+        }
+
+        if (!this.jobDispatcher) {
+          subscriber.complete();
+          return;
+        }
+        unsubscribe = this.jobDispatcher.subscribeProgress(jobId, (evt) => {
+          subscriber.next({ data: evt });
+          if (evt.status === 'succeeded' || evt.status === 'failed') {
+            subscriber.complete();
+          }
+        });
+      })();
+
+      return () => {
+        unsubscribe?.();
+      };
+    });
+  }
+
+  /**
+   * 路径 B：高复用组件 GitOps 自动提 PR 沉淀接口（仅研发/管理员权限）
+   */
+  @Roles('developer', 'admin')
+  @Post('materials/:id/git-pr')
+  async createMaterialPr(
+    @Param('id') id: string,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    const ver = await this.materialRepo.getVersionById(id);
+    if (!ver) {
+      throw new NotFoundException(`未找到组件版本 ${id}`);
+    }
+    if (ver.status !== 'published') {
+      throw new BadRequestException('仅允许将已发布的正式组件沉淀为 Git PR');
+    }
+    const prService = this.gitPrService ?? new GitPrService();
+    return prService.createMaterialPullRequest(ver, req?.user?.sub ?? 'developer');
   }
 
   @Post('figma')
   async figma(@Body() body: { url?: string }) {
     const { key, id } = parseFrameLink(body?.url ?? '');
-    const cacheKey = `${key}:${id}`;
-    const cached = this.figmaCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return cached.frame;
+    const cacheKey = `figma:${key}:${id}`;
+    const cached = await this.cache.get<DesignFrame>(cacheKey);
+    if (cached) return cached;
     const token = process.env.FIGMA_ACCESS_TOKEN;
     if (!token) {
       throw new ServiceUnavailableException('服务端未配置 FIGMA_ACCESS_TOKEN，也可以导入节点 JSON。');
@@ -181,11 +316,7 @@ export class DesignController {
       }
     }
     const result = readFigmaFrame(key, entry, images);
-    if (this.figmaCache.size >= 50) {
-      const oldest = this.figmaCache.keys().next().value;
-      if (oldest) this.figmaCache.delete(oldest);
-    }
-    this.figmaCache.set(cacheKey, { frame: result, expiresAt: Date.now() + 10 * 60_000 });
+    await this.cache.set(cacheKey, result, 600);
     return result;
   }
 
@@ -557,7 +688,13 @@ export class DesignController {
     const catalog = materialRegistry
       .exportCatalogForAgent()
       .filter((c) => !c.type.startsWith('Design') && c.type !== 'PageRoot');
-    const publishedContracts = getDesignContracts();
+    const queryText = [
+      prdContext ?? '',
+      ...frame.layers.slice(0, 60).map((l) => `${l.name} ${l.text?.text ?? ''}`),
+    ]
+      .join(' ')
+      .slice(0, 1500);
+    const publishedContracts = await this.getPublishedContractsForCatalog(queryText);
 
     const existingFieldKeysByType = new Map<string, Set<string>>();
     for (const c of catalog) {
@@ -854,9 +991,12 @@ export class DesignController {
   }
 
   /**
-   * Agent 2：根据 Agent 1 划分的组件边界 + Props 契约直接生成 TSX 代码并执行四重约束门禁
+   * Agent 2：根据 Agent 1 划分的组件边界 + Props 契约生成 TSX 代码与远程 ESM 产物
+   * - 当 EXECUTION_MODE=queue 或 body.async=true 时走异步队列模式（返回 { accepted: true, jobId }）
+   * - 默认本地开发保持同步返回，兼容现有调用方与单测
    */
   @Post('generate')
+  @HttpCode(200)
   async generate(
     @Body()
     body: {
@@ -864,7 +1004,9 @@ export class DesignController {
       key?: string;
       version?: number;
       template?: string;
+      async?: boolean;
     },
+    @Req() req?: AuthenticatedRequest,
   ) {
     const taskParsed = componentTaskSchema.safeParse(body?.task ?? body);
     if (!taskParsed.success) {
@@ -873,12 +1015,26 @@ export class DesignController {
         issues: taskParsed.error.issues,
       });
     }
+    const actor = req?.user?.sub ?? 'local-user';
+    if ((body?.async || process.env.EXECUTION_MODE === 'queue') && this.jobDispatcher) {
+      const job = await this.jobDispatcher.enqueueGenerate(taskParsed.data, actor, {
+        template: body?.template,
+      });
+      return {
+        accepted: true,
+        jobId: job.id,
+        status: job.status,
+        eventsUrl: `/api/design/jobs/${job.id}/events`,
+      };
+    }
+
     const agent = this.codingAgent ?? new CodingAgentService();
     try {
       return await agent.generate(taskParsed.data, {
         key: body?.key,
         version: body?.version,
         template: body?.template,
+        actor,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -890,17 +1046,50 @@ export class DesignController {
   }
 
   /**
-   * Agent 2：冻结草稿并发布到正式可复用组件库（published/），同步写入评测记录
+   * Agent 2：冻结草稿并发布到正式可复用组件库（仅研发/管理员角色可操作），同步写入远程 CDN 与评测记录
    */
+  @Roles('developer', 'admin')
   @Post('publish')
-  async publish(@Body() body: { key?: string; target?: string }) {
-    const target = body?.target || body?.key;
+  async publish(
+    @Body()
+    body: {
+      key?: string;
+      target?: string;
+      draftVersionId?: string;
+      editedSource?: string;
+      async?: boolean;
+    },
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    const target = body?.target || body?.key || body?.draftVersionId;
     if (!target || typeof target !== 'string') {
-      throw new BadRequestException('请提供待冻结发布的组件 key 或路径');
+      throw new BadRequestException('请提供待冻结发布的组件 key、路径或 draftVersionId');
     }
+    const actor = req?.user?.sub ?? 'local-user';
+    if ((body?.async || process.env.EXECUTION_MODE === 'queue') && this.jobDispatcher) {
+      const job = await this.jobDispatcher.enqueuePublish(
+        {
+          target: body?.target || body?.key,
+          draftVersionId: body?.draftVersionId,
+          editedSource: body?.editedSource,
+        },
+        actor,
+      );
+      return {
+        accepted: true,
+        jobId: job.id,
+        status: job.status,
+        eventsUrl: `/api/design/jobs/${job.id}/events`,
+      };
+    }
+
     const agent = this.codingAgent ?? new CodingAgentService();
     try {
-      const res = await agent.publish(target);
+      const res = await agent.publish(target, {
+        draftVersionId: body?.draftVersionId,
+        editedSource: body?.editedSource,
+        actor,
+      });
       if (this.evalsService) {
         this.evalsService.createRun({
           suite: 'component-publish',

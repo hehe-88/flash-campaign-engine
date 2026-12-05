@@ -1,0 +1,133 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgcrypto, vector]
+}
+
+model Material {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  componentKey  String            @unique @map("component_key") @db.VarChar(64)
+  kind          String            @default("design") @db.VarChar(16)
+  title         String            @db.VarChar(128)
+  category      String            @default("interactive") @db.VarChar(32)
+  latestVersion Int               @default(0) @map("latest_version")
+  tags          String[]          @default([])
+  createdBy     String            @map("created_by") @db.VarChar(64)
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+  versions      MaterialVersion[]
+
+  @@map("materials")
+}
+
+model MaterialVersion {
+  id               String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  componentKey     String                      @map("component_key") @db.VarChar(64)
+  version          Int?
+  draftTag         String?                     @map("draft_tag") @db.VarChar(64)
+  status           String                      @db.VarChar(16)
+  baseType         String?                     @map("base_type") @db.VarChar(128)
+  manifestJson     Json                        @map("manifest_json")
+  sourceCode       String                      @map("source_code")
+  bundleUrl        String                      @map("bundle_url")
+  bundleIntegrity  String                      @map("bundle_integrity") @db.VarChar(128)
+  verificationJson Json                        @map("verification_json")
+  editDiffRatio    Float                       @default(0) @map("edit_diff_ratio") @db.Real
+  embedding        Unsupported("vector(1536)")?
+  createdBy        String                      @map("created_by") @db.VarChar(64)
+  publishedBy      String?                     @map("published_by") @db.VarChar(64)
+  createdAt        DateTime                    @default(now()) @map("created_at") @db.Timestamptz(6)
+  publishedAt      DateTime?                   @map("published_at") @db.Timestamptz(6)
+  material         Material                    @relation(fields: [componentKey], references: [componentKey])
+
+  @@unique([componentKey, version], map: "uq_material_published_ver")
+  @@unique([componentKey, draftTag], map: "uq_material_draft_tag")
+  @@index([status, componentKey], map: "idx_mv_status_key")
+  @@map("material_versions")
+}
+
+model Page {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug          String        @unique @db.VarChar(128)
+  title         String        @db.VarChar(256)
+  draftSchema   Json          @map("draft_schema")
+  designMeta    Json?         @map("design_meta")
+  liveReleaseId String?       @map("live_release_id") @db.Uuid
+  revision      Int           @default(1)
+  createdBy     String        @map("created_by") @db.VarChar(64)
+  updatedBy     String        @map("updated_by") @db.VarChar(64)
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+  releases      PageRelease[]
+
+  @@map("pages")
+}
+
+model PageRelease {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  pageId         String   @map("page_id") @db.Uuid
+  slug           String   @db.VarChar(128)
+  releaseNo      Int      @map("release_no")
+  schemaSnapshot Json     @map("schema_snapshot")
+  materialsLock  Json     @map("materials_lock")
+  publishedBy    String   @map("published_by") @db.VarChar(64)
+  publishedAt    DateTime @default(now()) @map("published_at") @db.Timestamptz(6)
+  page           Page     @relation(fields: [pageId], references: [id], onDelete: Cascade)
+
+  @@unique([pageId, releaseNo], map: "uq_page_release_no")
+  @@index([slug, releaseNo], map: "idx_page_releases_slug")
+  @@map("page_releases")
+}
+
+model CodingJob {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobType          String   @map("job_type") @db.VarChar(24)
+  status           String   @db.VarChar(24)
+  stage            String   @default("queued") @db.VarChar(32)
+  componentKey     String   @map("component_key") @db.VarChar(64)
+  payloadJson      Json     @map("payload_json")
+  resultVersionId  String?  @map("result_version_id") @db.Uuid
+  resultJson       Json?    @map("result_json")
+  tracesJson       Json     @default("[]") @map("traces_json")
+  verificationJson Json?    @map("verification_json")
+  modelName        String?  @map("model_name") @db.VarChar(64)
+  attempts         Int      @default(0)
+  totalMs          Int?     @map("total_ms")
+  errorMessage     String?  @map("error_message")
+  createdBy        String   @map("created_by") @db.VarChar(64)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([status, createdAt], map: "idx_jobs_status_created")
+  @@map("coding_jobs")
+}
+
+model EvalRun {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  suite       String   @db.VarChar(64)
+  model       String   @db.VarChar(64)
+  overallPass Boolean  @map("overall_pass")
+  passRate    Float    @map("pass_rate") @db.Real
+  totalMs     Int      @map("total_ms")
+  stagesJson  Json     @map("stages_json")
+  diagnosis   String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("eval_runs")
+}
+
+model Asset {
+  sha256      String   @id @db.Char(32)
+  objectKey   String   @map("object_key")
+  cdnUrl      String   @map("cdn_url")
+  contentType String   @map("content_type") @db.VarChar(64)
+  sizeBytes   Int      @map("size_bytes")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("assets")
+}

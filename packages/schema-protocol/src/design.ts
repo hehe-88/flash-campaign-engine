@@ -305,6 +305,10 @@ export const codingGenerationResultSchema = z.object({
   traces: z.array(codingAttemptTraceSchema),
   verification: codingVerificationReportSchema,
   sourceCode: z.string(),
+  versionId: z.string().optional(),
+  draftTag: z.string().optional(),
+  bundleUrl: z.string().optional(),
+  bundleIntegrity: z.string().optional(),
 });
 export type CodingGenerationResult = z.infer<typeof codingGenerationResultSchema>;
 export const componentTaskSchema = z.object({

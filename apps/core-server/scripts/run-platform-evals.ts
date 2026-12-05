@@ -502,7 +502,7 @@ async function runStage3(): Promise<EvalStageResult> {
     replaced.props.name === '定制标题' &&
     replaced.props.price === 188;
 
-  const pagesService = new PagesService(new LocalStoreService());
+  const pagesService = new PagesService();
   const devAudit = pagesService.auditSchema({
     version: 1,
     rootId: 'root',

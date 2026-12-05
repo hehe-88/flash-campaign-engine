@@ -105,10 +105,12 @@ export function installDesignRelease(
 export function installDesignDraft(
   raw: DesignRelease,
   register: (type: string, fn: MaterialRendererFn) => void,
+  draftTag?: string,
 ) {
   const c = designContractSchema.parse(raw.manifest);
-  const type = designDraftType(c);
-  registerDesignContractMaterial(raw, type, ' (本地草稿)', register);
+  const type = draftTag ? `design.${c.key}@${draftTag}` : designDraftType(c);
+  const suffix = draftTag && draftTag !== 'dev' ? ` (远程草稿 ${draftTag})` : ' (本地草稿)';
+  registerDesignContractMaterial(raw, type, suffix, register);
   draftContracts.set(type, c);
 }
 

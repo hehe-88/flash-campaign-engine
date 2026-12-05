@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { OBJECT_STORAGE_PORT, type IObjectStorageService } from '../ports/index.js';
 import { REPO_ROOT } from '../storage/local-store.service.js';
 
 const MIME_TO_EXT: Record<string, string> = {
@@ -37,8 +38,14 @@ export interface StoredAsset {
 export class AssetStorageService {
   private readonly assetsDir: string;
 
-  constructor(assetsDir?: string) {
-    this.assetsDir = assetsDir ?? process.env.LOCAL_ASSETS_DIR ?? join(REPO_ROOT, 'storage/assets');
+  constructor(
+    @Optional() assetsDir?: string,
+    @Optional() @Inject(OBJECT_STORAGE_PORT) private readonly objectStorage?: IObjectStorageService,
+  ) {
+    this.assetsDir =
+      typeof assetsDir === 'string'
+        ? assetsDir
+        : (process.env.LOCAL_ASSETS_DIR ?? join(REPO_ROOT, 'storage/assets'));
   }
 
   isConfigured(): boolean {
@@ -61,9 +68,27 @@ export class AssetStorageService {
     if (buffer.byteLength > 10 * 1024 * 1024) {
       throw new BadRequestException('单张图片不能超过 10MB');
     }
-    mkdirSync(this.assetsDir, { recursive: true });
     const hash = createHash('sha256').update(buffer).digest('hex').slice(0, 32);
     const filename = `${hash}.${ext}`;
+
+    // 云端模式（或注入了远端对象存储时）：直接去重上传至 S3/OSS + CDN
+    if (this.objectStorage && process.env.STORAGE_MODE === 'cloud') {
+      const objectKey = `assets/${filename}`;
+      const uploaded = await this.objectStorage.putObject({
+        key: objectKey,
+        body: buffer,
+        contentType,
+        cacheControl: 'public, max-age=31536000, immutable',
+      });
+      return {
+        key: uploaded.key,
+        url: uploaded.cdnUrl,
+        contentType,
+        size: buffer.byteLength,
+      };
+    }
+
+    mkdirSync(this.assetsDir, { recursive: true });
     const filePath = join(this.assetsDir, filename);
     if (!existsSync(filePath)) {
       writeFileSync(filePath, buffer);

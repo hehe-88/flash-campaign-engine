@@ -12,3 +12,11 @@ export {
   installDesignRelease,
   type DesignRelease,
 } from './design/renderers.js';
+export {
+  clearRemoteMaterialCache,
+  ensureRemoteMaterialsLoaded,
+  registerRemoteMaterialModule,
+  type EnsureRemoteMaterialsOptions,
+  type RemoteMaterialLoadError,
+  type RemoteMaterialModule,
+} from './design/remote-loader.js';

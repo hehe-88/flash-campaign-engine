@@ -187,6 +187,16 @@ interface NodeViewProps {
   nodeId: NodeId;
 }
 
+function MaterialSlotRenderer({
+  renderer,
+  slot,
+}: {
+  renderer: MaterialRendererFn;
+  slot: MaterialRenderSlotContext;
+}) {
+  return <>{renderer(slot)}</>;
+}
+
 function NodeView({ schema, nodeId }: NodeViewProps) {
   const ctx = useCampaignRenderContext();
   const { mode, selectedNodeId, nodeLabels, componentHighlights, previewVariants, onSelectNode } =
@@ -231,7 +241,29 @@ function NodeView({ schema, nodeId }: NodeViewProps) {
   }
 
   const renderer = getMaterialRenderer(node.type);
-  if (!renderer) return null;
+  if (!renderer) {
+    if (mode === 'canvas' && node.type.startsWith('design.')) {
+      return (
+        <div
+          data-node-id={node.id}
+          data-node-type={node.type}
+          data-remote-pending="true"
+          style={{
+            margin: '8px 12px',
+            padding: '12px 14px',
+            borderRadius: '8px',
+            backgroundColor: '#eff6ff',
+            border: '1px dashed #93c5fd',
+            color: '#1d4ed8',
+            fontSize: '12px',
+          }}
+        >
+          {`远程组件加载中或未注册 (${node.type})`}
+        </div>
+      );
+    }
+    return null;
+  }
 
   const activeVariantId = previewVariants?.[node.id];
   const manifest = materialRegistry.get(node.type);
@@ -246,12 +278,17 @@ function NodeView({ schema, nodeId }: NodeViewProps) {
   const isSubtreeSelected =
     mode === 'canvas' ? isTargetInSubtree(schema, node.id, selectedNodeId) : false;
 
-  const renderedBody = renderer({
-    node,
-    effectiveProps,
-    childElements,
-    isSubtreeSelected,
-  });
+  const renderedBody = (
+    <MaterialSlotRenderer
+      renderer={renderer}
+      slot={{
+        node,
+        effectiveProps,
+        childElements,
+        isSubtreeSelected,
+      }}
+    />
+  );
 
   const wrappedContent = matchedVariant?.mockResources ? (
     <CampaignRenderContext.Provider

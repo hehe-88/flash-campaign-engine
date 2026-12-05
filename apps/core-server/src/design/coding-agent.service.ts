@@ -13,7 +13,19 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
+import {
+  bundleRemoteMaterial,
+  extractComponentFunctionFromSource,
+} from '@flash/sandbox-runner';
+import {
+  LocalMaterialRegistryRepository,
+  LocalObjectStorageAdapter,
+  MATERIAL_REGISTRY_PORT,
+  OBJECT_STORAGE_PORT,
+  type IMaterialRegistryRepository,
+  type IObjectStorageService,
+} from '../ports/index.js';
 import { Window } from 'happy-dom';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -699,6 +711,9 @@ export interface PublishComponentResult {
   version: number;
   type: string;
   publishedPath: string;
+  versionId?: string;
+  bundleUrl?: string;
+  bundleIntegrity?: string;
   attempts: number;
   model: string;
   totalMs: number;
@@ -708,15 +723,45 @@ export interface PublishComponentResult {
 
 @Injectable()
 export class CodingAgentService {
+  private readonly registryRepo: IMaterialRegistryRepository;
+  private readonly objectStorage: IObjectStorageService;
+
+  constructor(
+    @Optional() @Inject(MATERIAL_REGISTRY_PORT) registryRepo?: IMaterialRegistryRepository,
+    @Optional() @Inject(OBJECT_STORAGE_PORT) objectStorage?: IObjectStorageService,
+  ) {
+    this.registryRepo = registryRepo ?? new LocalMaterialRegistryRepository();
+    this.objectStorage = objectStorage ?? new LocalObjectStorageAdapter();
+  }
+
+  async resolveBaseComponentContextAsync(
+    baseMaterialType?: string,
+  ): Promise<BaseComponentContext | undefined> {
+    if (!baseMaterialType) return undefined;
+    const remote = await this.registryRepo.getVersionByType(baseMaterialType);
+    if (remote) {
+      const latest = await this.registryRepo.getLatestPublishedVersionNumber(remote.componentKey);
+      return {
+        kind: 'published',
+        type: baseMaterialType,
+        suggestedKey: remote.componentKey,
+        nextVersion: Math.max(latest, remote.version ?? remote.manifest.version) + 1,
+        existingFields: remote.manifest.fields,
+        sourceCode: remote.sourceCode,
+      };
+    }
+    return resolveBaseComponentContext(baseMaterialType);
+  }
+
   async generate(
     rawTask: unknown,
-    options?: { key?: string; version?: number; template?: string },
+    options?: { key?: string; version?: number; template?: string; actor?: string },
   ): Promise<CodingGenerationResult> {
     const task = componentTaskSchema.parse(rawTask);
     const startedAt = Date.now();
     const baseContext =
       task.action === 'modify_existing'
-        ? resolveBaseComponentContext(task.baseMaterialType)
+        ? await this.resolveBaseComponentContextAsync(task.baseMaterialType)
         : undefined;
     const contract = buildContractFromTask(task, { ...options, baseContext });
     mkdirSync(WORK_DIR, { recursive: true });
@@ -894,9 +939,32 @@ export class CodingAgentService {
           ),
         );
 
+        // 编译零依赖远程 ESM 工厂包并写入对象存储 + 物料注册中心
+        const bundleOut = await bundleRemoteMaterial(contract, component);
+        const draftTag = `draft-${bundleOut.contentHash8}`;
+        const uploaded = await this.objectStorage.putObject({
+          key: `materials/drafts/${contract.key}/${draftTag}.mjs`,
+          body: bundleOut.bundleCode,
+          contentType: 'application/javascript; charset=utf-8',
+        });
+        const storedDraft = await this.registryRepo.createDraftVersion({
+          componentKey: contract.key,
+          draftTag,
+          baseType: task.baseMaterialType,
+          manifest: contract,
+          sourceCode: fullSource,
+          bundleUrl: uploaded.cdnUrl,
+          bundleIntegrity: bundleOut.bundleIntegrity,
+          verification,
+          createdBy: options?.actor ?? 'local-user',
+        });
+
         return {
           key: contract.key,
-          draftType: `design.${contract.key}@dev`,
+          draftType:
+            process.env.STORAGE_MODE === 'cloud'
+              ? storedDraft.type
+              : `design.${contract.key}@dev`,
           draftPath: `packages/ui-materials/src/design/drafts/${contract.key}.tsx`,
           mode: template ? 'template' : 'model',
           model: modelName,
@@ -906,6 +974,10 @@ export class CodingAgentService {
           traces,
           verification,
           sourceCode: fullSource,
+          versionId: storedDraft.id,
+          draftTag,
+          bundleUrl: uploaded.cdnUrl,
+          bundleIntegrity: bundleOut.bundleIntegrity,
         };
       }
 
@@ -925,11 +997,29 @@ export class CodingAgentService {
     );
   }
 
-  async publish(targetArg: string): Promise<PublishComponentResult> {
-    const file = this.resolvePublishTarget(targetArg);
-    const source = readFileSync(file, 'utf8');
+  async publish(
+    targetArg: string,
+    options?: { draftVersionId?: string; editedSource?: string; actor?: string },
+  ): Promise<PublishComponentResult> {
+    let source: string;
+    let localFile: string | null = null;
+    let baselineSource: string | null = null;
+
+    if (options?.draftVersionId) {
+      const draftRec = await this.registryRepo.getVersionById(options.draftVersionId);
+      if (!draftRec) {
+        throw new Error(`找不到草稿版本记录: ${options.draftVersionId}`);
+      }
+      baselineSource = draftRec.sourceCode;
+      source = options.editedSource ?? draftRec.sourceCode;
+    } else if (options?.editedSource) {
+      source = options.editedSource;
+    } else {
+      localFile = this.resolvePublishTarget(targetArg);
+      source = readFileSync(localFile, 'utf8');
+    }
+
     mkdirSync(WORK_DIR, { recursive: true });
-    mkdirSync(PUBLISHED_DIR, { recursive: true });
     const stage = mkdtempSync(join(WORK_DIR, 'check-'));
     const checkedFile = join(stage, 'component.tsx');
     writeFileSync(checkedFile, source);
@@ -944,64 +1034,136 @@ export class CodingAgentService {
         throw new Error('组件未通过双态 SSR 渲染门禁，禁止发布');
       }
 
-      const lock = join(PUBLISHED_DIR, '.publish-lock');
-      mkdirSync(lock);
-      try {
-        const name = c.key + '_v' + c.version;
-        const pubPath = join(PUBLISHED_DIR, name + '.tsx');
-        const indexPath = join(PUBLISHED_DIR, 'index.ts');
-        const before = existsSync(indexPath) ? readFileSync(indexPath, 'utf8') : '';
-        if (existsSync(pubPath) && readFileSync(pubPath, 'utf8') !== source) {
-          throw new Error(`版本 ${name} 已存在且内容不同，请提高 manifest.version`);
-        }
-        const line = 'export { default as ' + name + ' } from "./' + name + '.js";';
-        if (!existsSync(pubPath)) renameSync(checkedFile, pubPath);
-        if (!before.includes(line)) {
-          const next = join(stage, 'index.next');
-          writeFileSync(next, (before.trimEnd() ? before.trimEnd() + '\n' : '') + line + '\n');
-          renameSync(next, indexPath);
-        }
+      const componentFn = extractComponentFunctionFromSource(source);
+      const latestVer = await this.registryRepo.getLatestPublishedVersionNumber(c.key);
+      const nextVersion = Math.max(latestVer + 1, c.version);
+      const finalContract: DesignContract = { ...c, version: nextVersion };
 
-        const traceCandidates = [join(dirname(file), 'run.json'), join(WORK_DIR, c.key + '.run.json')];
-        const traceFile = traceCandidates.find((p) => existsSync(p));
-        const generatedBaselineFile = join(WORK_DIR, c.key + '.generated.tsx');
-        const editDiffRatio = existsSync(generatedBaselineFile)
-          ? computeEditDiffRatio(readFileSync(generatedBaselineFile, 'utf8'), source)
-          : 0;
+      // 编译并上传不可变正式版远程 ESM 至 OSS/CDN
+      const bundleOut = await bundleRemoteMaterial(finalContract, componentFn);
+      const uploaded = await this.objectStorage.putObject({
+        key: `materials/published/${c.key}/v${nextVersion}.${bundleOut.contentHash8}.mjs`,
+        body: bundleOut.bundleCode,
+        contentType: 'application/javascript; charset=utf-8',
+      });
 
-        let totalMs = 0;
-        let attempts = 1;
-        let modelName = process.env.LLM_MODEL || 'deepseek-chat';
-        if (traceFile) {
-          const trace = JSON.parse(readFileSync(traceFile, 'utf8')) as Record<string, unknown>;
-          const startedAt = Number(trace.startedAt ?? Date.now());
-          const publishedAt = Number(trace.publishedAt ?? Date.now());
-          trace.publishedAt = publishedAt;
-          trace.editDiffRatio = editDiffRatio;
-          trace.propSensitivityRate = verification.propSensitivity.rate;
-          totalMs = Math.max(0, publishedAt - startedAt);
-          attempts = Number(trace.attempts ?? 1);
-          modelName = String(trace.model ?? modelName);
-          writeFileSync(traceFile, JSON.stringify(trace, null, 2));
-        }
+      const traceCandidates = [
+        ...(localFile ? [join(dirname(localFile), 'run.json')] : []),
+        join(WORK_DIR, c.key + '.run.json'),
+      ];
+      const traceFile = traceCandidates.find((p) => existsSync(p));
+      const generatedBaselineFile = join(WORK_DIR, c.key + '.generated.tsx');
+      const baseline =
+        baselineSource ??
+        (existsSync(generatedBaselineFile) ? readFileSync(generatedBaselineFile, 'utf8') : null);
+      const editDiffRatio = baseline ? computeEditDiffRatio(baseline, source) : 0;
 
-        return {
-          key: c.key,
-          version: c.version,
-          type: designType(c),
-          publishedPath: `packages/ui-materials/src/design/published/${name}.tsx`,
-          attempts,
-          model: modelName,
-          totalMs,
-          editDiffRatio,
-          verification,
-        };
-      } finally {
-        rmSync(lock, { recursive: true, force: true });
+      // 在物料注册中心原子写入正式版本（数据库唯一约束防并发冲突）
+      const storedPublished = await this.registryRepo.promoteToPublished({
+        componentKey: c.key,
+        expectedVersion: nextVersion,
+        manifest: finalContract,
+        sourceCode: source,
+        bundleUrl: uploaded.cdnUrl,
+        bundleIntegrity: bundleOut.bundleIntegrity,
+        verification,
+        editDiffRatio,
+        publishedBy: options?.actor ?? 'local-user',
+      });
+
+      let totalMs = 0;
+      let attempts = 1;
+      let modelName = process.env.LLM_MODEL || 'deepseek-chat';
+      if (traceFile) {
+        const trace = JSON.parse(readFileSync(traceFile, 'utf8')) as Record<string, unknown>;
+        const startedAt = Number(trace.startedAt ?? Date.now());
+        const publishedAt = Number(trace.publishedAt ?? Date.now());
+        trace.publishedAt = publishedAt;
+        trace.editDiffRatio = editDiffRatio;
+        trace.propSensitivityRate = verification.propSensitivity.rate;
+        totalMs = Math.max(0, publishedAt - startedAt);
+        attempts = Number(trace.attempts ?? 1);
+        modelName = String(trace.model ?? modelName);
+        writeFileSync(traceFile, JSON.stringify(trace, null, 2));
       }
+
+      const name = finalContract.key + '_v' + finalContract.version;
+      // 非云端模式下保留同步写本地 published/ 的兼容行为
+      if (process.env.STORAGE_MODE !== 'cloud') {
+        mkdirSync(PUBLISHED_DIR, { recursive: true });
+        const lock = join(PUBLISHED_DIR, '.publish-lock');
+        mkdirSync(lock);
+        try {
+          const pubPath = join(PUBLISHED_DIR, name + '.tsx');
+          const indexPath = join(PUBLISHED_DIR, 'index.ts');
+          const before = existsSync(indexPath) ? readFileSync(indexPath, 'utf8') : '';
+          if (existsSync(pubPath) && readFileSync(pubPath, 'utf8') !== source) {
+            throw new Error(`版本 ${name} 已存在且内容不同，请提高 manifest.version`);
+          }
+          const line = 'export { default as ' + name + ' } from "./' + name + '.js";';
+          if (!existsSync(pubPath)) renameSync(checkedFile, pubPath);
+          if (!before.includes(line)) {
+            const next = join(stage, 'index.next');
+            writeFileSync(next, (before.trimEnd() ? before.trimEnd() + '\n' : '') + line + '\n');
+            renameSync(next, indexPath);
+          }
+        } finally {
+          rmSync(lock, { recursive: true, force: true });
+        }
+      }
+
+      return {
+        key: finalContract.key,
+        version: finalContract.version,
+        type: designType(finalContract),
+        publishedPath: `packages/ui-materials/src/design/published/${name}.tsx`,
+        versionId: storedPublished.id,
+        bundleUrl: uploaded.cdnUrl,
+        bundleIntegrity: bundleOut.bundleIntegrity,
+        attempts,
+        model: modelName,
+        totalMs,
+        editDiffRatio,
+        verification,
+      };
     } finally {
       rmSync(stage, { recursive: true, force: true });
     }
+  }
+
+  async listLibraryAsync() {
+    const base = this.listLibrary();
+    const remotePublished = await this.registryRepo.listVersions({ status: 'published' });
+    const remoteDrafts = await this.registryRepo.listVersions({ status: 'draft' });
+
+    const publishedMap = new Map<string, DesignContract & { bundleUrl?: string; bundleIntegrity?: string; versionId?: string }>();
+    for (const c of base.published) {
+      publishedMap.set(designType(c), c);
+    }
+    for (const r of remotePublished) {
+      publishedMap.set(r.type, {
+        ...r.manifest,
+        bundleUrl: r.bundleUrl,
+        bundleIntegrity: r.bundleIntegrity,
+        versionId: r.id,
+      });
+    }
+
+    return {
+      builtin: base.builtin,
+      published: [...publishedMap.values()],
+      draftFiles: base.draftFiles,
+      remoteDrafts: remoteDrafts.map((d) => ({
+        id: d.id,
+        key: d.componentKey,
+        type: d.type,
+        draftTag: d.draftTag,
+        title: d.manifest.title,
+        bundleUrl: d.bundleUrl,
+        bundleIntegrity: d.bundleIntegrity,
+        createdAt: d.createdAt,
+      })),
+    };
   }
 
   listLibrary() {

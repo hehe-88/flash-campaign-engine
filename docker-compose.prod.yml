@@ -1,0 +1,106 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: flash_campaign
+      POSTGRES_USER: flash
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flash_dev_pass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./infra/postgres/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flash -d flash_campaign"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-flashminio}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-flashminio123}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  core-server:
+    build:
+      context: .
+      dockerfile: apps/core-server/Dockerfile
+    env_file:
+      - .env.production
+    environment:
+      STORAGE_MODE: cloud
+      EXECUTION_MODE: queue
+      DATABASE_URL: postgresql://flash:${POSTGRES_PASSWORD:-flash_dev_pass}@postgres:5432/flash_campaign
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT: http://minio:9000
+      S3_FORCE_PATH_STYLE: "true"
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  coding-worker:
+    build:
+      context: .
+      dockerfile: apps/coding-worker/Dockerfile
+    env_file:
+      - .env.production
+    environment:
+      STORAGE_MODE: cloud
+      SANDBOX_MODE: ${SANDBOX_MODE:-subprocess}
+      DATABASE_URL: postgresql://flash:${POSTGRES_PASSWORD:-flash_dev_pass}@postgres:5432/flash_campaign
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT: http://minio:9000
+      S3_FORCE_PATH_STYLE: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  preview-runtime:
+    build:
+      context: .
+      dockerfile: apps/preview-runtime/Dockerfile
+    ports:
+      - "5199:8080"
+
+  editor-studio:
+    build:
+      context: .
+      dockerfile: apps/editor-studio/Dockerfile
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-http://localhost:4000/api}
+        VITE_PREVIEW_SANDBOX_ORIGIN: ${VITE_PREVIEW_SANDBOX_ORIGIN:-http://localhost:5199}
+    ports:
+      - "5188:80"
+    depends_on:
+      - core-server
+      - preview-runtime
+
+volumes:
+  pg_data:
+  redis_data:
+  minio_data:

@@ -21,7 +21,9 @@ import {
   type PageData,
   type RecognizedComponent,
   type RecognizedComponentStatus,
+  type RemoteMaterialMeta,
   type SuggestedMaterial,
+  type WirePageData,
 } from '@flash/schema-protocol';
 import {
   PageRenderer,
@@ -41,6 +43,8 @@ import { createEditorStore } from '../store/editor-store.js';
 import { SchemaFormInspector } from '../workbench/SchemaFormInspector.js';
 import { fillDesignGap, insertDesignDraft, replaceNodesWithContract } from './flow.js';
 import { DesignEvalDashboard } from './DesignEvaluation.js';
+import { PreviewSandboxFrame } from './PreviewSandboxFrame.js';
+import { syncPageRemoteMaterials } from './remote-runtime.js';
 import './design.css';
 
 type WorkspaceTab = 'agents' | 'verify' | 'evals';
@@ -400,6 +404,11 @@ export function DesignWorkspace() {
   const [codingResults, setCodingResults] = useState<Record<string, CodingGenerationResult>>({});
   const [notice, setNotice] = useState('');
   const [previewRefUrl, setPreviewRefUrl] = useState<string | undefined>(undefined);
+  const [remoteMaterials, setRemoteMaterials] = useState<Record<string, RemoteMaterialMeta>>({});
+  const [remoteTick, setRemoteTick] = useState(0);
+  const previewSandboxOrigin =
+    (import.meta as unknown as { env?: Record<string, string> }).env
+      ?.VITE_PREVIEW_SANDBOX_ORIGIN || '';
 
   const suppressDirtyRef = useRef(false);
 
@@ -422,6 +431,15 @@ export function DesignWorkspace() {
     setNotice(`正在加载本地会话「${slug}」…`);
     try {
       const data = await requestJson<ServerPageResponse>(`/pages/${encodeURIComponent(slug)}`);
+      try {
+        const synced = await syncPageRemoteMaterials(data.draftSchema as WirePageData);
+        if (Object.keys(synced.resolvedMetas).length > 0) {
+          setRemoteMaterials((prev) => ({ ...prev, ...synced.resolvedMetas }));
+          setRemoteTick((v) => v + 1);
+        }
+      } catch {
+        // 本地离线模式或无远程物料时静默降级
+      }
       const parsedSchema = PageSchema.parse(data.draftSchema);
       const parsedMeta = parseServerMeta(data.designMeta);
       suppressDirtyRef.current = true;
@@ -1080,13 +1098,27 @@ export function DesignWorkspace() {
               <button onClick={() => setTab('agents')}>返回</button>
             </div>
             <div className="design-paper">
-              <PageRenderer
-                key={`verify-stage-r${draftRevision}`}
-                schema={schema}
-                mode="live"
-                selectedNodeId={null}
-                onSelectNode={(id) => select(id, { raw: true })}
-              />
+              {previewSandboxOrigin ? (
+                <PreviewSandboxFrame
+                  sandboxOrigin={previewSandboxOrigin}
+                  pageSchema={schema as unknown as WirePageData}
+                  mode="live"
+                  selectedNodeId={selectedId}
+                  remoteMaterials={remoteMaterials}
+                  onSelectNode={(id) => id && select(id, { raw: true })}
+                  onMaterialLoadError={(type, msg) =>
+                    setNotice(`预览沙箱加载远程组件 ${type} 失败：${msg}`)
+                  }
+                />
+              ) : (
+                <PageRenderer
+                  key={`verify-stage-r${draftRevision}-rm${remoteTick}`}
+                  schema={schema}
+                  mode="live"
+                  selectedNodeId={null}
+                  onSelectNode={(id) => select(id, { raw: true })}
+                />
+              )}
             </div>
           </section>
 
