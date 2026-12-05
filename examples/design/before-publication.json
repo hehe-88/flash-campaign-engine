@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "rootId": "root",
+  "nodes": {
+    "root": {
+      "id": "root",
+      "parentId": null,
+      "childrenIds": [
+        "fig:demoWorkshop:1%3A1"
+      ],
+      "type": "PageRoot",
+      "props": {
+        "title": "工作坊手册",
+        "backgroundColor": "#ffffff"
+      }
+    },
+    "fig:demoWorkshop:1%3A1": {
+      "id": "fig:demoWorkshop:1%3A1",
+      "parentId": "root",
+      "childrenIds": [
+        "fig:demoWorkshop:1%3A2",
+        "fig:demoWorkshop:1%3A3",
+        "fig:demoWorkshop:1%3A4"
+      ],
+      "origin": "ai",
+      "type": "DesignStack",
+      "props": {
+        "direction": "column",
+        "gap": 18,
+        "top": 24,
+        "right": 20,
+        "bottom": 24,
+        "left": 20,
+        "radius": 0,
+        "fill": "#ffffff00"
+      }
+    },
+    "fig:demoWorkshop:1%3A2": {
+      "id": "fig:demoWorkshop:1%3A2",
+      "parentId": "fig:demoWorkshop:1%3A1",
+      "childrenIds": [],
+      "origin": "ai",
+      "type": "DesignText",
+      "props": {
+        "text": "周末工作坊",
+        "size": 30,
+        "weight": 700,
+        "color": "#202124"
+      }
+    },
+    "fig:demoWorkshop:1%3A3": {
+      "id": "fig:demoWorkshop:1%3A3",
+      "parentId": "fig:demoWorkshop:1%3A1",
+      "childrenIds": [],
+      "origin": "ai",
+      "type": "DesignText",
+      "props": {
+        "text": "一起制作一份属于自己的印刷品。",
+        "size": 16,
+        "weight": 400,
+        "color": "#202124"
+      }
+    },
+    "fig:demoWorkshop:1%3A4": {
+      "id": "fig:demoWorkshop:1%3A4",
+      "parentId": "fig:demoWorkshop:1%3A1",
+      "childrenIds": [],
+      "origin": "ai",
+      "type": "DesignGap",
+      "props": {
+        "task": {
+          "fileKey": "demoWorkshop",
+          "nodeId": "1:4",
+          "matchKey": "example-disclosure-row",
+          "name": "可展开的材料清单",
+          "texts": [
+            "需要带什么？",
+            "带上笔记本和铅笔，其余材料由工作室提供。"
+          ],
+          "properties": {},
+          "requirement": "",
+          "layers": [
+            {
+              "id": "1:4",
+              "name": "可展开的材料清单",
+              "kind": "instance",
+              "key": "example-disclosure-row",
+              "values": {},
+              "children": [
+                "1:5",
+                "1:6"
+              ]
+            },
+            {
+              "id": "1:5",
+              "name": "标题",
+              "kind": "text",
+              "text": {
+                "text": "需要带什么？",
+                "size": 16,
+                "weight": 400,
+                "color": "#202124"
+              },
+              "children": []
+            },
+            {
+              "id": "1:6",
+              "name": "展开说明",
+              "kind": "text",
+              "text": {
+                "text": "带上笔记本和铅笔，其余材料由工作室提供。",
+                "size": 16,
+                "weight": 400,
+                "color": "#202124"
+              },
+              "children": []
+            }
+          ]
+        }
+      }
+    }
+  }
+}

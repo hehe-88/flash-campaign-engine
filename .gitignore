@@ -17,9 +17,9 @@ out/
 # Test & coverage
 coverage/
 
-# Runtime static fallback snapshots (keep directory only)
-storage/snapshots/*
-!storage/snapshots/.gitkeep
+# Local runtime data & uploaded assets (zero-Docker persistence)
+storage/data/
+storage/assets/
 
 # Logs & OS
 *.log
@@ -30,3 +30,8 @@ pnpm-debug.log*
 .vscode/*
 !.vscode/settings.json
 !.vscode/extensions.json
+
+# Local component candidates awaiting developer review
+packages/ui-materials/design-work/
+packages/ui-materials/src/design/drafts/*.tsx
+packages/ui-materials/src/design/published/.publish-lock/

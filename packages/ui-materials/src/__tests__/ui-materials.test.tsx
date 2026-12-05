@@ -3,7 +3,7 @@ import { renderToString } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { PageRenderer, formatRemainingMs } from '../index.js';
 
-describe('@flash/ui-materials SSR & Zero-Drift Isomorphic Rendering', () => {
+describe('@flash/ui-materials Standard Component Library SSR Rendering', () => {
   const samplePage: PageData = {
     version: 1,
     rootId: 'root',
@@ -12,8 +12,8 @@ describe('@flash/ui-materials SSR & Zero-Drift Isomorphic Rendering', () => {
         id: 'root',
         type: 'PageRoot',
         parentId: null,
-        childrenIds: ['banner_1', 'cd_1', 'cp_1'],
-        props: { title: '数码年货节', backgroundColor: '#fff5f5' },
+        childrenIds: ['banner_1', 'cd_1', 'sec_1'],
+        props: { title: '标准组件库渲染验证', backgroundColor: '#f8fafc' },
       },
       banner_1: {
         id: 'banner_1',
@@ -28,49 +28,52 @@ describe('@flash/ui-materials SSR & Zero-Drift Isomorphic Rendering', () => {
         parentId: 'root',
         childrenIds: [],
         props: {
-          // 1 hour, 2 minutes, 5 seconds after serverNow (1_700_000_000_000)
           targetTime: 1_700_000_000_000 + (3600 + 125) * 1000,
-          prefixText: '距秒杀结束仅剩',
+          prefixText: '距活动结束仅剩',
         },
       },
-      cp_1: {
-        id: 'cp_1',
-        type: 'CouponCard',
+      sec_1: {
+        id: 'sec_1',
+        type: 'SectionContainer',
         parentId: 'root',
+        childrenIds: ['tabs_1'],
+        props: {
+          title: '核心组件区块',
+          subtitle: '复用组件库示例',
+          badgeText: 'REUSE',
+          themeColor: '#2563eb',
+        },
+      },
+      tabs_1: {
+        id: 'tabs_1',
+        type: 'TabsContainer',
+        parentId: 'sec_1',
         childrenIds: [],
         props: {
-          couponId: 'c_50',
-          title: '大家电专享神券',
-          discountCents: 5000,
-          thresholdCents: 19900,
-          buttonText: '立即疯抢',
+          tabs: [
+            { id: 't1', label: '热门房源' },
+            { id: 't2', label: '精品别墅' },
+          ],
+          defaultActiveIndex: 0,
+          activeColor: '#2563eb',
         },
       },
     },
   };
 
-  it('renders deterministic SSR HTML anchored to serverNow with anti-CLS aspect-ratio and data-node-id attributes', () => {
+  it('renders built-in reusable component library cleanly in SSR', () => {
     const html = renderToString(
-      <PageRenderer
-        schema={samplePage}
-        serverNow={1_700_000_000_000}
-        mode="live"
-        couponMap={{ c_50: { remainingStock: 88 } }}
-      />,
+      <PageRenderer schema={samplePage} serverNow={1_700_000_000_000} mode="live" />,
     );
 
-    // Anti-CLS aspect-ratio inline style present in initial SSR HTML
     expect(html).toContain('aspect-ratio:2.2');
-    // Deterministic countdown digits (01:02:05) independent of local Date.now()
+    expect(html).toContain('核心组件区块');
     expect(html).toContain('01');
     expect(html).toContain('02');
     expect(html).toContain('05');
-    // Integer cents formatted cleanly (5000 cents -> 50, 19900 cents -> 199)
-    expect(html).toContain('50');
-    expect(html).toContain('满 ¥199 可用');
-    expect(html).toContain('剩余库存 88 张');
-    // Exposure & sandbox hit-testing attributes attached
-    expect(html).toContain('data-node-id="cp_1"');
+    expect(html).toContain('热门房源');
+    expect(html).toContain('精品别墅');
+    expect(html).toContain('data-node-id="sec_1"');
   });
 
   it('formats zero/expired remainingMs cleanly', () => {

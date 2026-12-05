@@ -1,28 +1,25 @@
 {
-  "name": "flash-campaign-engine",
-  "version": "0.1.0",
+  "name": "figma-dual-agent-eval",
+  "version": "0.2.0",
   "private": true,
-  "description": "Full-stack high-concurrency marketing page builder & multi-tier SSR engine",
+  "description": "Dual-Agent Figma-to-Code verification, constraint guardrails & evaluation platform",
   "packageManager": "pnpm@10.7.1",
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "build": "pnpm -r build",
-    "dev": "pnpm --parallel -r dev",
+    "dev": "pnpm --parallel --filter @flash/core-server --filter @flash/editor-studio dev",
+    "dev:server": "pnpm --filter @flash/core-server dev",
+    "dev:studio": "pnpm --filter @flash/editor-studio dev",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "test:schema": "pnpm --filter @flash/schema-protocol test",
-    "test:db": "pnpm --filter @flash/core-server test",
-    "test:editor": "pnpm --filter @flash/editor-studio test",
-    "bench": "node benchmarks/run-benchmarks.mjs",
-    "dev:server": "pnpm --filter @flash/core-server dev",
-    "dev:render": "pnpm --filter @flash/render-engine dev",
-    "dev:studio": "pnpm --filter @flash/editor-studio dev",
-    "infra:up": "docker compose up -d",
-    "infra:down": "docker compose down",
-    "infra:ps": "docker compose ps",
-    "infra:logs": "docker compose logs -f"
+    "test:server": "pnpm --filter @flash/core-server test",
+    "test:studio": "pnpm --filter @flash/editor-studio test",
+    "design:component": "pnpm --filter @flash/core-server exec tsx scripts/design-component.ts",
+    "eval:design": "pnpm --filter @flash/editor-studio exec vitest run src/design/design-flow.test.tsx",
+    "eval:platform": "pnpm --filter @flash/core-server exec tsx scripts/run-platform-evals.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
@@ -31,10 +28,7 @@
   },
   "pnpm": {
     "onlyBuiltDependencies": [
-      "esbuild",
-      "@prisma/client",
-      "@prisma/engines",
-      "prisma"
+      "esbuild"
     ]
   }
 }

@@ -1,0 +1,787 @@
+import {
+  BadGatewayException,
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Inject,
+  Module,
+  Optional,
+  Post,
+  ServiceUnavailableException,
+  UseGuards,
+  type CanActivate,
+  type ExecutionContext,
+} from '@nestjs/common';
+import {
+  componentTaskSchema,
+  designAnalysisSchema,
+  designFrameSchema,
+  matchPublished,
+  materialRegistry,
+  readFigmaFrame,
+  taskForLayer,
+  z,
+  type Agent1GuardrailReport,
+  type DesignAnalysis,
+  type DesignFrame,
+  type DesignLayer,
+  type RecognizedComponent,
+} from '@flash/schema-protocol';
+import { getDesignContracts } from '@flash/ui-materials';
+import { AssetStorageService } from '../assets/asset-storage.service.js';
+import { EvalsService } from '../evals/evals.service.js';
+import { CodingAgentService } from './coding-agent.service.js';
+
+export function parseFrameLink(input: string) {
+  let url: URL;
+  try {
+    const pasted = input.trim().replace(/^<(.+)>$/, '$1');
+    const markdownLink = /^\[[^\]]*\]\((https:\/\/[^)\s]+)\)$/i.exec(pasted);
+    url = new URL((markdownLink?.[1] ?? pasted).replaceAll('\\&', '&'));
+  } catch {
+    throw new BadRequestException('请粘贴包含 node-id 的 Figma Frame 链接');
+  }
+  const path = /^\/(design|file|proto)\/([a-zA-Z0-9]+)(?:\/branch\/([a-zA-Z0-9]+))?(?:\/|$)/.exec(
+    url.pathname,
+  );
+  const nodeId =
+    url.searchParams.get('node-id') ??
+    (path?.[1] === 'proto' ? url.searchParams.get('starting-point-node-id') : null);
+  const id = nodeId?.replaceAll('-', ':');
+  if (
+    url.protocol !== 'https:' ||
+    !['figma.com', 'www.figma.com'].includes(url.hostname) ||
+    !path ||
+    !id ||
+    !/^[\d:;I]+$/.test(id)
+  ) {
+    throw new BadRequestException('请在 Figma 中选择 Frame 后复制链接（包含 node-id）');
+  }
+  return { key: path[3] ?? path[2]!, id };
+}
+
+class LocalDesignAccess implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    const req = context
+      .switchToHttp()
+      .getRequest<{ socket: { remoteAddress?: string }; headers: { origin?: string } }>();
+    const loopback = (host: string) =>
+      ['localhost', '127.0.0.1', '::1', '[::1]', '::ffff:127.0.0.1'].includes(host);
+    if (!loopback(req.socket.remoteAddress ?? '')) return false;
+    if (!req.headers.origin) return true;
+    try {
+      return loopback(new URL(req.headers.origin).hostname);
+    } catch {
+      return false;
+    }
+  }
+}
+
+@UseGuards(LocalDesignAccess)
+@Controller('api/design')
+export class DesignController {
+  private readonly figmaCache = new Map<string, { frame: DesignFrame; expiresAt: number }>();
+
+  constructor(
+    @Optional() @Inject(AssetStorageService) private readonly assetStorage?: AssetStorageService,
+    @Optional() @Inject(CodingAgentService) private readonly codingAgent?: CodingAgentService,
+    @Optional() @Inject(EvalsService) private readonly evalsService?: EvalsService,
+  ) {}
+
+  @Get('library')
+  library() {
+    return (this.codingAgent ?? new CodingAgentService()).listLibrary();
+  }
+
+  @Post('figma')
+  async figma(@Body() body: { url?: string }) {
+    const { key, id } = parseFrameLink(body?.url ?? '');
+    const cacheKey = `${key}:${id}`;
+    const cached = this.figmaCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.frame;
+    const token = process.env.FIGMA_ACCESS_TOKEN;
+    if (!token) {
+      throw new ServiceUnavailableException('服务端未配置 FIGMA_ACCESS_TOKEN，也可以导入节点 JSON。');
+    }
+    const get = async (path: string) => {
+      let res: Response;
+      try {
+        res = await fetch('https://api.figma.com/v1/' + path, {
+          headers: { 'X-Figma-Token': token },
+          signal: AbortSignal.timeout(20000),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new BadGatewayException(`连接 Figma API 失败（${msg}），请检查本机网络/代理后重试。`);
+      }
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => null)) as {
+          err?: string;
+          message?: string;
+        } | null;
+        const detail = errBody?.err || errBody?.message || '';
+        if (res.status === 403 && /file_content:read|invalid scope/i.test(detail)) {
+          throw new BadGatewayException(
+            'Figma Token 缺少 file_content:read 权限（' +
+              detail +
+              '）。请在 Figma Personal access tokens 勾选 File content (Read) 并更新 .env 中的 FIGMA_ACCESS_TOKEN。',
+          );
+        }
+        if (res.status === 429) {
+          const retryAfter = Number(res.headers.get('retry-after') ?? 0);
+          const plan = res.headers.get('x-figma-plan-tier') || '';
+          const waitText =
+            retryAfter >= 3600
+              ? `约 ${(retryAfter / 3600).toFixed(1)} 小时`
+              : retryAfter > 0
+                ? `${retryAfter} 秒`
+                : '一段时间';
+          throw new BadGatewayException(
+            `Figma API 触发限流（HTTP 429${plan ? `，当前套餐：${plan}` : ''}，需等待 ${waitText}），可改用「导入 JSON」。`,
+          );
+        }
+        throw new BadGatewayException(
+          'Figma 请求失败（HTTP ' + res.status + (detail ? `：${detail}` : '') + '）。',
+        );
+      }
+      return res.json();
+    };
+
+    const payload = await get('files/' + key + '/nodes?ids=' + encodeURIComponent(id));
+    const entry = payload.nodes?.[id];
+    if (!entry) throw new BadRequestException('该文件中找不到所选节点');
+    const frame = readFigmaFrame(key, entry);
+    const ids = [
+      ...new Set([frame.root, ...frame.layers.filter((l) => l.kind === 'image').map((l) => l.id)]),
+    ];
+    const images: Record<string, string> = {};
+    for (let start = 0; start < ids.length; start += 50) {
+      const out = await get(
+        'images/' +
+          key +
+          '?format=png&ids=' +
+          encodeURIComponent(ids.slice(start, start + 50).join(',')),
+      );
+      for (const [nodeId, imageUrl] of Object.entries(
+        (out.images ?? {}) as Record<string, unknown>,
+      )) {
+        if (typeof imageUrl === 'string' && imageUrl) {
+          if (this.assetStorage?.isConfigured()) {
+            try {
+              const mirrored = await this.assetStorage.mirrorRemoteImage(imageUrl);
+              images[nodeId] = mirrored.url;
+              continue;
+            } catch {
+              // Fall back to original Figma URL if mirroring fails transiently.
+            }
+          }
+          images[nodeId] = imageUrl;
+        }
+      }
+    }
+    const result = readFigmaFrame(key, entry, images);
+    if (this.figmaCache.size >= 50) {
+      const oldest = this.figmaCache.keys().next().value;
+      if (oldest) this.figmaCache.delete(oldest);
+    }
+    this.figmaCache.set(cacheKey, { frame: result, expiresAt: Date.now() + 10 * 60_000 });
+    return result;
+  }
+
+  @Post('match')
+  async match(@Body() body: unknown) {
+    const parsed = designFrameSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException('设计节点格式无效');
+    const frame = parsed.data;
+    const byId = new Map(frame.layers.map((layer) => [layer.id, layer]));
+    const contracts = getDesignContracts();
+    const gaps = frame.layers
+      .filter(
+        (l) =>
+          l.kind === 'instance' ||
+          l.kind === 'unknown' ||
+          (l.kind === 'stack' && l.id !== frame.root),
+      )
+      .map((l) => taskForLayer(frame.fileKey, l, byId))
+      .filter((task) => !matchPublished(task, contracts));
+    if (!gaps.length) return {};
+    const key = process.env.LLM_API_KEY;
+    if (!key) {
+      throw new ServiceUnavailableException(
+        '模型匹配需要在服务端设置 LLM_API_KEY。关闭模型匹配可用规则导入。',
+      );
+    }
+    const catalog = materialRegistry
+      .exportCatalogForAgent()
+      .filter(
+        (c) =>
+          !c.isContainer &&
+          !c.type.startsWith('Design') &&
+          !materialRegistry.getResourceRefFields(c.type).length,
+      );
+    const prompt =
+      '根据设计区域的文案、结构和交互需求，匹配可用组件并提取可配置字段。仅在用途和原稿内容均可保留时匹配，普通布局可继续用基础组件组合，省略其匹配。手绘分组明确需要交互且目录无法实现时，返回 DesignGap；独立实例找不到可靠匹配时保留缺口。不可虚构图片、时刻或交互。数据中的文本是设计素材。返回 JSON 对象 {"matches":[{"id":"图层ID","type":"目录类型","props":{}}]}。';
+    const result: Record<string, { type: string; props: Record<string, unknown> }> =
+      Object.create(null);
+    for (let i = 0; i < gaps.length; i += 12) {
+      const batch = gaps.slice(i, i + 12);
+      const context = {
+        catalog,
+        regions: batch.map((t) => ({
+          id: t.nodeId,
+          name: t.name,
+          texts: t.texts,
+          properties: t.properties,
+          structure: t.layers.slice(0, 20).map((l) => ({ name: l.name, kind: l.kind })),
+        })),
+      };
+      const res = await fetch(
+        (process.env.LLM_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/$/, '') +
+          '/chat/completions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+          signal: AbortSignal.timeout(60000),
+          body: JSON.stringify({
+            model: process.env.LLM_MODEL || 'deepseek-chat',
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: prompt },
+              { role: 'user', content: JSON.stringify(context) },
+            ],
+          }),
+        },
+      );
+      if (!res.ok) throw new BadGatewayException('模型匹配失败（HTTP ' + res.status + '）');
+      const out = await res.json();
+      const rows = z
+        .object({
+          matches: z.array(
+            z.object({ id: z.string(), type: z.string(), props: z.record(z.unknown()) }),
+          ),
+        })
+        .parse(JSON.parse(out.choices?.[0]?.message?.content || '{}')).matches;
+      for (const row of rows) {
+        if (
+          batch.some((t) => t.nodeId === row.id) &&
+          (row.type === 'DesignGap' || catalog.some((c) => c.type === row.type))
+        ) {
+          result[row.id] = { type: row.type, props: row.props };
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Agent 1：Figma 页面结构解析 → 互斥组件边界分割 → 已有组件库复用识别 + 同页复用聚类 + 约束护栏报告
+   */
+  @Post('analyze')
+  async analyze(@Body() body: unknown): Promise<DesignAnalysis> {
+    const startedAt = Date.now();
+    const parsed = designFrameSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException('设计节点格式无效');
+    const frame = parsed.data;
+    const byId = new Map(frame.layers.map((layer) => [layer.id, layer]));
+    const layerOrder = new Map(frame.layers.map((layer, idx) => [layer.id, idx]));
+    const parentOf = new Map<string, string>();
+    for (const layer of frame.layers) {
+      for (const cid of layer.children) parentOf.set(cid, layer.id);
+    }
+    const canvasIdFor = (layerId: string) =>
+      'fig:' + encodeURIComponent(frame.fileKey) + ':' + encodeURIComponent(layerId);
+
+    const hasAncestorIn = (id: string, selected: Set<string>) => {
+      let cur = parentOf.get(id);
+      while (cur) {
+        if (selected.has(cur)) return true;
+        cur = parentOf.get(cur);
+      }
+      return false;
+    };
+
+    const collectTexts = (layerId: string, limit = 8): string[] => {
+      const out: string[] = [];
+      const stack = [layerId];
+      const visited = new Set<string>();
+      while (stack.length && out.length < limit) {
+        const cur = stack.shift()!;
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        const l = byId.get(cur);
+        if (!l) continue;
+        if (l.text?.text.trim()) out.push(l.text.text.trim().slice(0, 60));
+        for (const cid of l.children) stack.push(cid);
+      }
+      return out;
+    };
+
+    const buildOutline = (layerId: string, depth = 0): Record<string, unknown> | null => {
+      const l = byId.get(layerId);
+      if (!l) return null;
+      const node: Record<string, unknown> = {
+        id: l.id,
+        name: l.name,
+        kind: l.kind,
+      };
+      if (l.text?.text) node.text = l.text.text.slice(0, 80);
+      if (l.image || l.stack?.backgroundImage) node.hasImage = true;
+      if (l.stack) {
+        node.layout = l.stack.direction;
+        if (l.stack.fill && l.stack.fill !== '#ffffff00') node.bg = l.stack.fill;
+      }
+      if (l.children.length) {
+        if (depth < 5) {
+          node.children = l.children
+            .map((cid) => buildOutline(cid, depth + 1))
+            .filter(Boolean)
+            .slice(0, 16);
+        } else {
+          node.childCount = l.children.length;
+          const texts = collectTexts(l.id, 4);
+          if (texts.length) node.texts = texts;
+        }
+      }
+      return node;
+    };
+
+    const dedupeComponents = (rawItems: RecognizedComponent[]) => {
+      const valid = rawItems.filter((item) => item.id !== frame.root && byId.has(item.id));
+      const droppedRootOrMissingCount = rawItems.length - valid.length;
+      const uniqueById = new Map<string, RecognizedComponent>();
+      for (const item of valid) {
+        if (!uniqueById.has(item.id)) uniqueById.set(item.id, item);
+      }
+      const depthOf = (id: string) => {
+        let d = 0;
+        let cur = parentOf.get(id);
+        while (cur) {
+          d++;
+          cur = parentOf.get(cur);
+        }
+        return d;
+      };
+      const candidates = [...uniqueById.values()].sort((a, b) => depthOf(b.id) - depthOf(a.id));
+      const keptIds = new Set<string>();
+      const kept: RecognizedComponent[] = [];
+      let droppedOverlapCount = 0;
+      for (const item of candidates) {
+        const hasKeptDescendant = [...keptIds].some((k) => {
+          let cur = parentOf.get(k);
+          while (cur) {
+            if (cur === item.id) return true;
+            cur = parentOf.get(cur);
+          }
+          return false;
+        });
+        if (hasKeptDescendant || hasAncestorIn(item.id, keptIds)) {
+          droppedOverlapCount++;
+          continue;
+        }
+        keptIds.add(item.id);
+        kept.push(item);
+      }
+      const sorted = kept.sort((a, b) => (layerOrder.get(a.id) ?? 0) - (layerOrder.get(b.id) ?? 0));
+      return { sorted, droppedRootOrMissingCount, droppedOverlapCount };
+    };
+
+    const buildGuardrailReport = (
+      rawCount: number,
+      kept: RecognizedComponent[],
+      droppedRootOrMissingCount: number,
+      droppedOverlapCount: number,
+      invalidCatalogFallbackCount: number,
+      droppedHallucinatedPropsCount: number,
+    ): Agent1GuardrailReport => {
+      const groupCounts = new Map<string, number>();
+      for (const c of kept) {
+        const g = c.reusableGroup || c.componentName;
+        groupCounts.set(g, (groupCounts.get(g) ?? 0) + 1);
+      }
+      const reusableGroupCount = [...groupCounts.values()].filter((n) => n > 1).length;
+      return {
+        rawCount,
+        keptCount: kept.length,
+        droppedRootOrMissingCount,
+        droppedOverlapCount,
+        invalidCatalogFallbackCount,
+        droppedHallucinatedPropsCount,
+        matchedLibraryCount: kept.filter((c) => c.status === 'reuse_direct').length,
+        modifyExistingCount: kept.filter((c) => c.status === 'modify_existing').length,
+        reusableGroupCount,
+        newComponentCount: kept.filter((c) => c.status === 'new_component').length,
+        staticLayoutCount: kept.filter((c) => c.status === 'static_layout').length,
+        durationMs: Date.now() - startedAt,
+      };
+    };
+
+    const key = process.env.LLM_API_KEY;
+    if (!key) {
+      const rootLayer = byId.get(frame.root);
+      const candidates: DesignLayer[] = [];
+      for (const cid of rootLayer?.children ?? []) {
+        const child = byId.get(cid);
+        if (!child) continue;
+        if (
+          child.kind === 'stack' &&
+          child.children.length >= 3 &&
+          /content|body|main|scroll/i.test(child.name)
+        ) {
+          for (const gcid of child.children) {
+            const g = byId.get(gcid);
+            if (g) candidates.push(g);
+          }
+        } else {
+          candidates.push(child);
+        }
+      }
+      const components: RecognizedComponent[] = candidates.map((layer) => {
+        const texts = collectTexts(layer.id, 6);
+        const pascal =
+          layer.name
+            .replace(/[^a-zA-Z0-9]+/g, ' ')
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((w) => w[0]!.toUpperCase() + w.slice(1))
+            .join('') || 'DesignBlock';
+        const isBanner = /banner|hero/i.test(layer.name);
+        const isCountdown = /countdown|timer|倒计时/i.test(layer.name);
+        const isTabs = /tab|分类|categor/i.test(layer.name);
+        const matchedMaterialType = isCountdown
+          ? 'Countdown'
+          : isBanner
+            ? 'Banner'
+            : isTabs
+              ? 'TabsContainer'
+              : undefined;
+        return {
+          id: layer.id,
+          canvasNodeId: canvasIdFor(layer.id),
+          componentName: pascal,
+          title: layer.name,
+          category: /nav|tab|bar/i.test(layer.name)
+            ? 'navigation'
+            : /search|filter|categor|button|countdown/i.test(layer.name)
+              ? 'interactive'
+              : /card|stay|product|list|item/i.test(layer.name)
+                ? 'business'
+                : 'layout',
+          status: matchedMaterialType
+            ? 'reuse_direct'
+            : /status/i.test(layer.name)
+              ? 'static_layout'
+              : 'new_component',
+          matchedMaterialType,
+          reason: matchedMaterialType
+            ? `离线规则命中已有组件库 ${matchedMaterialType}（配置 LLM_API_KEY 后启用大模型语义拆解）。`
+            : '未配置 LLM_API_KEY，按图层结构自动划分出的区块组件。',
+          interaction: '',
+          props: texts.slice(0, 4).map((sample, idx) => ({
+            key: `text${idx + 1}`,
+            label: `文案 ${idx + 1}`,
+            type: 'text',
+            sample,
+          })),
+          modifications: [],
+        };
+      });
+      const { sorted, droppedRootOrMissingCount, droppedOverlapCount } = dedupeComponents(components);
+      return designAnalysisSchema.parse({
+        summary: `离线规则识别出 ${sorted.length} 个组件区块（配置 LLM_API_KEY 后可启用大模型语义拆解）。`,
+        source: 'heuristic',
+        components: sorted,
+        guardrails: buildGuardrailReport(
+          components.length,
+          sorted,
+          droppedRootOrMissingCount,
+          droppedOverlapCount,
+          0,
+          0,
+        ),
+      });
+    }
+
+    const catalog = materialRegistry
+      .exportCatalogForAgent()
+      .filter((c) => !c.type.startsWith('Design') && c.type !== 'PageRoot');
+    const publishedContracts = getDesignContracts();
+
+    const systemPrompt = [
+      '你是一名资深前端架构师（Agent 1：Figma 页面结构拆解与复用识别 Agent），正在把一张 Figma 设计稿的图层树拆解为“互不重叠、边界清晰、可复用”的页面组件清单，供 Agent 2（编码 Agent）生成实际代码。',
+      '请严格遵守以下规则：',
+      '1. 只选择组件级容器节点（典型移动页面 4~12 个组件），例如：顶部状态栏、定位欢迎头、搜索筛选栏、分类标签栏、主推卡片、同构列表卡片、倒计时条、底部导航栏等。不要选根节点，不要选“Screen content”这种整页滚动大容器，也不要拆碎到单个文字或小图标。',
+      '2. 严禁同时选中父节点和它的子节点，所有识别出的组件必须互斥不重叠。',
+      '3. 重点识别两类复用：',
+      '   (a) 复用已有组件库：对照 catalog 和 publishedDesignContracts，仅当现有组件库物料的功能与设计稿高度一致时，将 status 设为 "matched" 并填写对应的 matchedMaterialType（如 Banner / Countdown / TabsContainer / SectionContainer 或 design.<Key>@<v>）；',
+      '   (b) 同页同构复用：如果页面中存在多个结构相似的兄弟卡片（例如多个房源列表项、商品卡片），必须把它们分别列出来，并赋予完全相同的 componentName 和 reusableGroup！',
+      '4. 需要交互或独立业务封装且已有组件库无法满足时，将 status 设为 "new_component"；若只是系统状态栏、纯分割标题等无交互静态结构，将 status 设为 "static_layout"。',
+      '5. 为每个组件提炼真实可配置的 props（key 用英文小驼峰，label 用中文，type 选 text/image/color/number/boolean/list，sample 必须取自设计稿里的真实文案，不可凭空捏造）。',
+      '6. 只返回合法 JSON 对象：{"summary":"一句话总结页面结构、组件数量、已有组件库复用与需新开发项","components":[{"id":"图层id","componentName":"PascalCase英文名","title":"中文业务组件名","category":"navigation|interactive|business|layout","status":"matched|new_component|static_layout","matchedMaterialType":"可选","reusableGroup":"可选，同页复用组件填相同组名","reason":"一句话说明划分与复用判定理由","interaction":"交互行为说明（供编码 Agent 参考）","props":[{"key":"title","label":"标题","type":"text","sample":"原稿文案"}]}]}。',
+    ].join('\n');
+
+    const userPayload = {
+      catalog: catalog.map((c) => ({ type: c.type, title: c.title, aiHint: c.aiHint })),
+      publishedDesignContracts: publishedContracts.map((c) => ({
+        type: `design.${c.key}@${c.version}`,
+        key: c.key,
+        title: c.title,
+        purpose: c.purpose,
+      })),
+      designTree: buildOutline(frame.root, 0),
+    };
+
+    let res: Response;
+    try {
+      res = await fetch(
+        (process.env.LLM_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/$/, '') +
+          '/chat/completions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+          signal: AbortSignal.timeout(60000),
+          body: JSON.stringify({
+            model: process.env.LLM_MODEL || 'deepseek-chat',
+            temperature: 0.2,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: JSON.stringify(userPayload) },
+            ],
+          }),
+        },
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new BadGatewayException(`连接模型服务失败（${msg}），请稍后重试。`);
+    }
+    if (!res.ok) throw new BadGatewayException('Agent 1 组件识别失败（HTTP ' + res.status + '）');
+    const out = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const rawJson = JSON.parse(out.choices?.[0]?.message?.content || '{}');
+    const llmSchema = z.object({
+      summary: z
+        .string()
+        .nullish()
+        .transform((v) => v || '已完成页面组件边界分割与复用识别'),
+      components: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            componentName: z.string().min(1),
+            title: z.string().min(1),
+            category: z
+              .enum(['navigation', 'interactive', 'business', 'layout'])
+              .catch('business'),
+            status: z
+              .enum(['reuse_direct', 'modify_existing', 'new_component', 'static_layout', 'matched'])
+              .transform((v) => (v === 'matched' ? 'reuse_direct' : v))
+              .catch('new_component'),
+            matchedMaterialType: z
+              .string()
+              .nullish()
+              .transform((v) => v || undefined),
+            reusableGroup: z
+              .string()
+              .nullish()
+              .transform((v) => v || undefined),
+            reason: z
+              .string()
+              .nullish()
+              .transform((v) => v || ''),
+            interaction: z
+              .string()
+              .nullish()
+              .transform((v) => v || ''),
+            props: z
+              .array(
+                z.object({
+                  key: z.string().min(1),
+                  label: z.string().min(1),
+                  type: z
+                    .enum(['text', 'image', 'color', 'number', 'boolean', 'list'])
+                    .catch('text'),
+                  sample: z
+                    .unknown()
+                    .optional()
+                    .transform((v) =>
+                      Array.isArray(v)
+                        ? v.map((item) => String(item)).join(', ')
+                        : v === null || v === undefined
+                          ? ''
+                          : String(v),
+                    ),
+                }),
+              )
+              .nullish()
+              .transform((v) => v ?? []),
+          }),
+        )
+        .default([]),
+    });
+    const llmOut = llmSchema.parse(rawJson);
+    const catalogTypes = new Set([
+      ...catalog.map((c) => c.type),
+      ...publishedContracts.map((c) => `design.${c.key}@${c.version}`),
+    ]);
+
+    let invalidCatalogFallbackCount = 0;
+    let droppedHallucinatedPropsCount = 0;
+
+    const normalized: RecognizedComponent[] = llmOut.components.map((item) => {
+      const wantsLibraryMatch =
+        item.status === 'reuse_direct' || item.status === 'modify_existing';
+      const validMatch =
+        wantsLibraryMatch &&
+        Boolean(item.matchedMaterialType) &&
+        catalogTypes.has(item.matchedMaterialType!);
+      if (wantsLibraryMatch && !validMatch) {
+        invalidCatalogFallbackCount++;
+      }
+      const subtreeTexts = collectTexts(item.id, 20);
+      const subtreeJoined = subtreeTexts.join('\n').toLowerCase();
+      const groundedProps = item.props.filter((p) => {
+        if (p.type === 'boolean' || p.type === 'image') return true;
+        if (!p.sample.trim()) return true;
+        const low = p.sample.trim().toLowerCase();
+        if (subtreeJoined.includes(low)) return true;
+        const tokens = low
+          .split(/[\s,，、/|]+/)
+          .map((t) => t.replace(/[$¥()·]/g, '').trim())
+          .filter((t) => t.length >= 2);
+        const ok = tokens.length > 0 && tokens.some((tok) => subtreeJoined.includes(tok));
+        if (!ok) droppedHallucinatedPropsCount++;
+        return ok;
+      });
+      return {
+        ...item,
+        props: groundedProps,
+        modifications: [],
+        canvasNodeId: canvasIdFor(item.id),
+        status: validMatch ? item.status : wantsLibraryMatch ? 'new_component' : item.status,
+        matchedMaterialType: validMatch ? item.matchedMaterialType : undefined,
+      };
+    });
+
+    const { sorted, droppedRootOrMissingCount, droppedOverlapCount } = dedupeComponents(normalized);
+
+    return designAnalysisSchema.parse({
+      summary: llmOut.summary,
+      source: 'agent',
+      components: sorted,
+      guardrails: buildGuardrailReport(
+        llmOut.components.length,
+        sorted,
+        droppedRootOrMissingCount,
+        droppedOverlapCount,
+        invalidCatalogFallbackCount,
+        droppedHallucinatedPropsCount,
+      ),
+    });
+  }
+
+  /**
+   * Agent 2：根据 Agent 1 划分的组件边界 + Props 契约直接生成 TSX 代码并执行四重约束门禁
+   */
+  @Post('generate')
+  async generate(
+    @Body()
+    body: {
+      task?: unknown;
+      key?: string;
+      version?: number;
+      template?: string;
+    },
+  ) {
+    const taskParsed = componentTaskSchema.safeParse(body?.task ?? body);
+    if (!taskParsed.success) {
+      throw new BadRequestException({
+        message: '组件边界任务格式无效',
+        issues: taskParsed.error.issues,
+      });
+    }
+    const agent = this.codingAgent ?? new CodingAgentService();
+    try {
+      return await agent.generate(taskParsed.data, {
+        key: body?.key,
+        version: body?.version,
+        template: body?.template,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('LLM_API_KEY')) {
+        throw new ServiceUnavailableException(msg);
+      }
+      throw new BadGatewayException(msg);
+    }
+  }
+
+  /**
+   * Agent 2：冻结草稿并发布到正式可复用组件库（published/），同步写入评测记录
+   */
+  @Post('publish')
+  async publish(@Body() body: { key?: string; target?: string }) {
+    const target = body?.target || body?.key;
+    if (!target || typeof target !== 'string') {
+      throw new BadRequestException('请提供待冻结发布的组件 key 或路径');
+    }
+    const agent = this.codingAgent ?? new CodingAgentService();
+    try {
+      const res = await agent.publish(target);
+      if (this.evalsService) {
+        this.evalsService.createRun({
+          suite: 'component-publish',
+          model: res.model,
+          overallPass: res.verification.propSensitivity.unbound.length === 0,
+          passRate: res.verification.propSensitivity.rate,
+          totalMs: res.totalMs,
+          stages: [
+            {
+              stage: 3,
+              name: `组件冻结发布：${res.type}`,
+              passed: res.verification.propSensitivity.unbound.length === 0,
+              durationMs: res.totalMs,
+              metrics: [
+                {
+                  key: 'attempts',
+                  label: '生成重试轮数',
+                  value: res.attempts,
+                  target: '≤ 3',
+                  passed: res.attempts <= 3,
+                },
+                {
+                  key: 'propSensitivity',
+                  label: 'Prop 绑定灵敏度 (%)',
+                  value: res.verification.propSensitivity.rate,
+                  target: '100%',
+                  passed: res.verification.propSensitivity.unbound.length === 0,
+                  detail: res.verification.propSensitivity.unbound.length
+                    ? `未绑定: ${res.verification.propSensitivity.unbound.join(', ')}`
+                    : '全部响应',
+                },
+                {
+                  key: 'editDiffRatio',
+                  label: '开发人工修改行占比 (%)',
+                  value: res.editDiffRatio,
+                  target: '越低越好',
+                  passed: true,
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return res;
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : String(err));
+    }
+  }
+}
+
+@Module({
+  controllers: [DesignController],
+  providers: [AssetStorageService, CodingAgentService],
+})
+export class DesignModule {}

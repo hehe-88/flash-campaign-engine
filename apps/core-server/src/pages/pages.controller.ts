@@ -1,62 +1,43 @@
-import { Body, Controller, Get, Inject, Param, Patch, Post, Put, Query } from '@nestjs/common';
-import { CouponsService } from '../coupons/coupons.service.js';
+import { Body, Controller, Delete, Get, Inject, Param, Post, Put } from '@nestjs/common';
 import { PagesService } from './pages.service.js';
 
-@Controller('api')
+@Controller('api/pages')
 export class PagesController {
-  constructor(
-    @Inject(PagesService) private readonly pagesService: PagesService,
-    @Inject(CouponsService) private readonly couponsService: CouponsService,
-  ) {}
+  constructor(@Inject(PagesService) private readonly pagesService: PagesService) {}
 
-  @Get('pages/:slug')
-  async getPage(@Param('slug') slug: string) {
+  @Get()
+  listPages() {
+    return this.pagesService.listPages();
+  }
+
+  @Post()
+  createPage(
+    @Body() body: { slug?: string; title?: string; schema?: unknown; designMeta?: unknown },
+  ) {
+    return this.pagesService.createPage(body);
+  }
+
+  @Get(':slug')
+  getPage(@Param('slug') slug: string) {
     return this.pagesService.getPageBySlug(slug);
   }
 
-  @Put('pages/:slug/draft')
-  async saveDraft(@Param('slug') slug: string, @Body() body: { schema: unknown }) {
-    return this.pagesService.saveDraft(slug, body.schema);
-  }
-
-  @Post('pages/:slug/publish')
-  async publish(
+  @Put(':slug/draft')
+  saveDraft(
     @Param('slug') slug: string,
-    @Body() body: { asGray?: boolean; grayRatio?: number },
+    @Body() body: { schema?: unknown; designMeta?: unknown },
   ) {
-    return this.pagesService.publishRelease(slug, body ?? {});
+    return this.pagesService.saveDraft(slug, body);
   }
 
-  @Patch('pages/:slug/gray')
-  async updateGray(
-    @Param('slug') slug: string,
-    @Body() body: { grayReleaseId: string | null; grayRatio: number },
-  ) {
-    return this.pagesService.updateGrayStrategy(slug, body);
+  @Delete(':slug')
+  deletePage(@Param('slug') slug: string) {
+    return this.pagesService.deletePage(slug);
   }
 
-  @Post('pages/:slug/rollback')
-  async rollback(@Param('slug') slug: string, @Body() body: { releaseId: string }) {
-    return this.pagesService.rollbackToRelease(slug, body.releaseId);
-  }
-
-  @Get('render/pointer/:slug')
-  async getPointer(@Param('slug') slug: string) {
-    return this.pagesService.getPagePointerMeta(slug);
-  }
-
-  @Get('render/release/:releaseId')
-  async getRelease(@Param('releaseId') releaseId: string) {
-    return this.pagesService.getReleaseSnapshotById(releaseId);
-  }
-
-  @Get('render/coupons/:pageId')
-  async getLiveCoupons(@Param('pageId') pageId: string, @Query('uid') uid?: string) {
-    return this.couponsService.getLiveCouponStates(pageId, uid);
-  }
-
-  @Get('render-target/:slug')
-  async resolveRender(@Param('slug') slug: string, @Query('uid') uid?: string) {
-    return this.pagesService.resolveRenderTarget(slug, uid || 'anon_visitor');
+  @Post(':slug/audit')
+  auditDraft(@Param('slug') slug: string, @Body() body?: { schema?: unknown }) {
+    const schema = body?.schema ?? this.pagesService.getPageBySlug(slug).draftSchema;
+    return this.pagesService.auditSchema(schema);
   }
 }

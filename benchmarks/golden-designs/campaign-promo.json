@@ -1,0 +1,146 @@
+{
+  "type": "COMPONENT",
+  "id": "p:1",
+  "name": "Summer Flash Sale",
+  "width": 402,
+  "height": 760,
+  "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 1, "g": 1, "b": 1 } }],
+  "children": [
+    {
+      "type": "FRAME",
+      "id": "p:2",
+      "name": "Hero Promo Banner",
+      "x": 0,
+      "y": 0,
+      "width": 402,
+      "height": 180,
+      "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 0.92, "g": 0.25, "b": 0.2 } }],
+      "children": [
+        {
+          "type": "TEXT",
+          "id": "p:3",
+          "name": "Headline",
+          "x": 24,
+          "y": 36,
+          "width": 354,
+          "height": 38,
+          "characters": "夏日限时闪购专场",
+          "fontSize": 28,
+          "fontName": { "family": "Inter", "style": "Bold", "variationSettings": { "wght": 700 } },
+          "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 1, "g": 1, "b": 1 } }]
+        },
+        {
+          "type": "TEXT",
+          "id": "p:4",
+          "name": "Subheadline",
+          "x": 24,
+          "y": 86,
+          "width": 354,
+          "height": 22,
+          "characters": "全场爆品低至 5 折，限量抢购",
+          "fontSize": 14,
+          "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 1, "g": 0.95, "b": 0.9 } }]
+        }
+      ]
+    },
+    {
+      "type": "FRAME",
+      "id": "p:10",
+      "name": "Category Filter Tabs",
+      "x": 24,
+      "y": 200,
+      "width": 354,
+      "height": 38,
+      "children": [
+        {
+          "type": "FRAME",
+          "id": "p:11",
+          "name": "All Deals",
+          "x": 0,
+          "y": 0,
+          "width": 96,
+          "height": 38,
+          "cornerRadius": 19,
+          "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 0.92, "g": 0.25, "b": 0.2 } }],
+          "children": [
+            { "type": "TEXT", "id": "p:12", "x": 16, "y": 10, "width": 64, "height": 18, "characters": "全部好物", "fontSize": 13 }
+          ]
+        },
+        {
+          "type": "FRAME",
+          "id": "p:13",
+          "name": "Digital",
+          "x": 106,
+          "y": 0,
+          "width": 96,
+          "height": 38,
+          "cornerRadius": 19,
+          "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 0.95, "g": 0.95, "b": 0.96 } }],
+          "children": [
+            { "type": "TEXT", "id": "p:14", "x": 16, "y": 10, "width": 64, "height": 18, "characters": "数码尖货", "fontSize": 13 }
+          ]
+        },
+        {
+          "type": "FRAME",
+          "id": "p:15",
+          "name": "Home",
+          "x": 212,
+          "y": 0,
+          "width": 96,
+          "height": 38,
+          "cornerRadius": 19,
+          "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 0.95, "g": 0.95, "b": 0.96 } }],
+          "children": [
+            { "type": "TEXT", "id": "p:16", "x": 16, "y": 10, "width": 64, "height": 18, "characters": "居家好物", "fontSize": 13 }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "FRAME",
+      "id": "p:20",
+      "name": "Deal Card 1",
+      "x": 24,
+      "y": 258,
+      "width": 354,
+      "height": 120,
+      "cornerRadius": 14,
+      "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 0.98, "g": 0.98, "b": 0.99 } }],
+      "children": [
+        { "type": "TEXT", "id": "p:21", "x": 16, "y": 16, "width": 220, "height": 22, "characters": "降噪蓝牙耳机 Pro", "fontSize": 16 },
+        { "type": "TEXT", "id": "p:22", "x": 16, "y": 46, "width": 160, "height": 18, "characters": "¥299 · 限时直降 ¥100", "fontSize": 13 },
+        { "type": "TEXT", "id": "p:23", "x": 260, "y": 40, "width": 78, "height": 32, "characters": "立即抢购", "fontSize": 13 }
+      ]
+    },
+    {
+      "type": "FRAME",
+      "id": "p:30",
+      "name": "Deal Card 2",
+      "x": 24,
+      "y": 394,
+      "width": 354,
+      "height": 120,
+      "cornerRadius": 14,
+      "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 0.98, "g": 0.98, "b": 0.99 } }],
+      "children": [
+        { "type": "TEXT", "id": "p:31", "x": 16, "y": 16, "width": 220, "height": 22, "characters": "便携高速吹风机 Air", "fontSize": 16 },
+        { "type": "TEXT", "id": "p:32", "x": 16, "y": 46, "width": 160, "height": 18, "characters": "¥199 · 限量 200 件", "fontSize": 13 },
+        { "type": "TEXT", "id": "p:33", "x": 260, "y": 40, "width": 78, "height": 32, "characters": "立即抢购", "fontSize": 13 }
+      ]
+    },
+    {
+      "type": "FRAME",
+      "id": "p:40",
+      "name": "Bottom Sticky Action Bar",
+      "x": 0,
+      "y": 680,
+      "width": 402,
+      "height": 80,
+      "fills": [{ "type": "SOLID", "visible": true, "color": { "r": 0.99, "g": 0.99, "b": 1 } }],
+      "children": [
+        { "type": "TEXT", "id": "p:41", "x": 24, "y": 28, "width": 200, "height": 22, "characters": "领 ¥50 满减神券", "fontSize": 15 },
+        { "type": "TEXT", "id": "p:42", "x": 280, "y": 28, "width": 98, "height": 22, "characters": "一键领取", "fontSize": 14 }
+      ]
+    }
+  ]
+}

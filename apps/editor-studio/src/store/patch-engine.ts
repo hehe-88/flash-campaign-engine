@@ -1,4 +1,10 @@
-import type { ComponentNode, NodeId, PageData, SchemaPatch } from '@flash/schema-protocol';
+import {
+  type ComponentNode,
+  type NodeId,
+  type PageData,
+  type SchemaPatch,
+  isContainerNodeType,
+} from '@flash/schema-protocol';
 
 /**
  * 迭代式收集指定节点及其所有后代节点（用于删除容器时斩草除根 & 保存 Undo 快照）
@@ -33,6 +39,42 @@ export function collectSubtree(
 }
 
 /**
+ * 沿 parentId 链向上迭代检查 `candidateAncestorId` 是否为 `targetId` 自身或其祖先。
+ * 用于拦截“把父容器拖入自身或自身后代节点”引发的内存状态树成环漏洞。
+ */
+export function isAncestorOrSelf(
+  nodes: Record<NodeId, ComponentNode>,
+  candidateAncestorId: NodeId,
+  targetId: NodeId,
+): boolean {
+  let cursor: NodeId | null = targetId;
+  const visited = new Set<NodeId>();
+
+  while (cursor !== null) {
+    if (cursor === candidateAncestorId) {
+      return true;
+    }
+    if (visited.has(cursor)) {
+      break;
+    }
+    visited.add(cursor);
+    cursor = nodes[cursor]?.parentId ?? null;
+  }
+
+  return false;
+}
+
+export function canMoveNode(schema: PageData, nodeId: NodeId, toParentId: NodeId): boolean {
+  if (nodeId === schema.rootId) return false;
+  const target = schema.nodes[nodeId];
+  const toParent = schema.nodes[toParentId];
+  if (!target || !target.parentId || !toParent) return false;
+  if (!isContainerNodeType(toParent.type)) return false;
+  if (isAncestorOrSelf(schema.nodes, nodeId, toParentId)) return false;
+  return true;
+}
+
+/**
  * 局部不可变（Immutable）状态更新核心：
  * 只浅拷贝 `schema.nodes` 映射及受影响的那 1～2 个节点对象，
  * 未受影响的兄弟组件保持严格引用相等（`===`），配合 React.memo / Zustand selector 实现 O(1) 精准重渲染。
@@ -41,7 +83,7 @@ export function applyPatch(schema: PageData, patch: SchemaPatch): PageData {
   switch (patch.op) {
     case 'add_node': {
       const parent = schema.nodes[patch.parentId];
-      if (!parent) return schema;
+      if (!parent || !isContainerNodeType(parent.type)) return schema;
 
       const nextChildren = [...parent.childrenIds];
       const clampedIndex = Math.max(0, Math.min(patch.index, nextChildren.length));
@@ -53,7 +95,6 @@ export function applyPatch(schema: PageData, patch: SchemaPatch): PageData {
         ? { ...patch.subtree }
         : { [patch.node.id]: patch.node };
 
-      // 确保挂载根节点的 parentId 指向目标父容器
       incomingNodes[patch.node.id] = {
         ...patch.node,
         parentId: patch.parentId,
@@ -74,7 +115,7 @@ export function applyPatch(schema: PageData, patch: SchemaPatch): PageData {
 
     case 'remove_node': {
       const parent = schema.nodes[patch.parentId];
-      if (!parent) return schema;
+      if (!parent || patch.nodeId === schema.rootId) return schema;
 
       const nextNodes: Record<NodeId, ComponentNode> = { ...schema.nodes };
       for (const id of Object.keys(patch.removedSubtree)) {
@@ -99,9 +140,16 @@ export function applyPatch(schema: PageData, patch: SchemaPatch): PageData {
 
       const updatedNode = {
         ...target,
+        // 若该节点最初由 AI 生成，被人工修改属性后自动迁移状态为 'ai-edited'，精准统计直通率与微调保留率
+        origin:
+          target.origin === 'ai' && '__markAiEdited' in patch.nextProps
+            ? 'ai-edited'
+            : target.origin,
         props: {
           ...target.props,
-          ...patch.nextProps,
+          ...Object.fromEntries(
+            Object.entries(patch.nextProps).filter(([k]) => k !== '__markAiEdited'),
+          ),
         },
       } as ComponentNode;
 
@@ -115,10 +163,14 @@ export function applyPatch(schema: PageData, patch: SchemaPatch): PageData {
     }
 
     case 'move_node': {
-      const target = schema.nodes[patch.nodeId];
+      if (!canMoveNode(schema, patch.nodeId, patch.toParentId)) {
+        return schema;
+      }
+
+      const target = schema.nodes[patch.nodeId]!;
       const fromParent = schema.nodes[patch.fromParentId];
-      const toParent = schema.nodes[patch.toParentId];
-      if (!target || !fromParent || !toParent) return schema;
+      const toParent = schema.nodes[patch.toParentId]!;
+      if (!fromParent) return schema;
 
       if (patch.fromParentId === patch.toParentId) {
         const list = fromParent.childrenIds.filter((id) => id !== patch.nodeId);
@@ -165,7 +217,7 @@ export function applyPatch(schema: PageData, patch: SchemaPatch): PageData {
 }
 
 /**
- * 生成任意指令的精确数学逆向指令（Undo 倒放与 iframe 增量同步复用同一套 Patch 协议）
+ * 生成任意指令的精确数学逆向指令（单步 Undo、AI 事务级批量回滚与 iframe 增量同步共用同一协议）
  */
 export function invertPatch(patch: SchemaPatch): SchemaPatch {
   switch (patch.op) {

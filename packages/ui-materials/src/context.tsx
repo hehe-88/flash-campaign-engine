@@ -1,42 +1,53 @@
-import type { NodeId } from '@flash/schema-protocol';
+import type { NodeId, RuntimeResourceBag } from '@flash/schema-protocol';
 import { createContext, useContext } from 'react';
 
-export interface CouponRuntimeInfo {
-  remainingStock?: number;
-  totalStock?: number;
-  claimed?: boolean;
-}
+export type { RuntimeResourceBag };
 
-export interface ClaimResult {
-  ok: boolean;
-  status: 'CLAIMED' | 'ALREADY_CLAIMED' | 'OUT_OF_STOCK' | 'IDEMPOTENT_REPLAY' | 'ERROR';
-  message: string;
-  remainingStock?: number;
+export interface CanvasComponentHighlight {
+  title: string;
+  badge?: string;
+  status?: 'reuse_direct' | 'modify_existing' | 'new_component' | 'static_layout';
 }
 
 export interface CampaignRenderContextValue {
   /**
-   * 服务端下发的权威基准毫秒时间戳（SSR 与首帧水合严格基于此值计算，根治 Hydration Mismatch #425）
+   * 基准毫秒时间戳（SSR 与首帧水合基于此值计算）
    */
   serverNow: number;
   /**
-   * 'live'：C 端真实营销活动页；'canvas'：B 端 iframe 沙箱搭建预览态
+   * 'live'：交互预览态；'canvas'：边界分割与组件检视态
    */
   mode: 'live' | 'canvas';
   selectedNodeId?: NodeId | null;
-  couponMap?: Record<string, CouponRuntimeInfo>;
+  /** 画布态下展示的节点名称映射（nodeId -> label） */
+  nodeLabels?: Record<NodeId, string>;
+  /** 画布态下展示的 Agent 1 识别组件高亮边界 */
+  componentHighlights?: Record<NodeId, CanvasComponentHighlight>;
+  /** 通用扩展资源字典 */
+  resources: RuntimeResourceBag;
+  /** 多态预览场景 ID（nodeId -> variantId） */
+  previewVariants?: Record<NodeId, string>;
   onSelectNode?: (nodeId: NodeId) => void;
-  onClaimCoupon?: (couponId: string, idempotencyKey: string) => Promise<ClaimResult>;
   onTrackClick?: (nodeId: NodeId, meta?: Record<string, unknown>) => void;
 }
 
 const defaultContext: CampaignRenderContextValue = {
   serverNow: 0,
   mode: 'live',
+  resources: {},
 };
 
 export const CampaignRenderContext = createContext<CampaignRenderContextValue>(defaultContext);
 
 export function useCampaignRenderContext(): CampaignRenderContextValue {
   return useContext(CampaignRenderContext);
+}
+
+export function useResourceItem<T = Record<string, unknown>>(
+  provider: string,
+  resourceId: string | undefined,
+): T | undefined {
+  const ctx = useContext(CampaignRenderContext);
+  if (!resourceId) return undefined;
+  return ctx.resources[provider]?.[resourceId] as T | undefined;
 }

@@ -1,13 +1,14 @@
 import { z } from 'zod';
-import { ComponentNodeSchema, NodeIdSchema } from './materials.js';
+import { materialRegistry } from './material-registry.js';
+import { ComponentNodeSchema, NodeIdSchema, isContainerNodeType } from './materials.js';
 
 /**
- * 页面组件树最大合法嵌套深度（防御极端超深单链攻击）
+ * 页面组件树最大合法嵌套深度（防御极端超深单链导致 SSR 栈溢出）
  */
 export const MAX_TREE_DEPTH = 32;
 
 /**
- * 基础语法层面的页面 Schema（仅校验单个节点内部字段合法性，尚未校验图拓扑结构）
+ * 基础语法层面的页面 Schema
  */
 export const RawPageSchema = z.object({
   version: z.literal(1).default(1),
@@ -17,17 +18,15 @@ export const RawPageSchema = z.object({
 
 export type RawPageData = z.infer<typeof RawPageSchema>;
 
-/**
- * 双向索引扁平树的拓扑异常枚举
- */
 export type TreeIssueCode =
-  | 'KEY_ID_MISMATCH'      // nodes[key].id !== key
-  | 'INVALID_ROOT'         // rootId 不存在、根节点 type !== 'PageRoot' 或根节点 parentId !== null
-  | 'DANGLING_CHILD'       // childrenIds 中引用了 nodes 里不存在的节点 ID
-  | 'BROKEN_PARENT_LINK'   // 父节点 childrenIds 指向了 child，但 child.parentId !== parent.id
-  | 'CYCLE_OR_SHARED_NODE' // 出现环路 (A -> B -> A) 或同一子节点被多个父节点同时引用
-  | 'MAX_DEPTH_EXCEEDED'   // 树深度超过 MAX_TREE_DEPTH (32)
-  | 'ORPHAN_NODE';         // nodes 表中存在从 rootId 出发不可达的残留孤儿节点
+  | 'KEY_ID_MISMATCH'
+  | 'INVALID_ROOT'
+  | 'LEAF_HAS_CHILDREN'
+  | 'DANGLING_CHILD'
+  | 'BROKEN_PARENT_LINK'
+  | 'CYCLE_OR_SHARED_NODE'
+  | 'MAX_DEPTH_EXCEEDED'
+  | 'ORPHAN_NODE';
 
 export interface TreeValidationIssue {
   code: TreeIssueCode;
@@ -36,12 +35,11 @@ export interface TreeValidationIssue {
 }
 
 /**
- * 双向索引扁平树的 O(N) 图不变量校验器（显式堆内存栈迭代实现，彻底免疫 V8 调用栈溢出）
+ * 双向索引扁平树的 O(N) 图不变量校验器（显式堆内存栈迭代实现，基于 MaterialRegistry 动态判定容器合法性）
  */
 export function validatePageTree(schema: RawPageData): TreeValidationIssue[] {
   const issues: TreeValidationIssue[] = [];
 
-  // 1. 校验字典 key 与节点内部 id 一致性
   for (const [key, node] of Object.entries(schema.nodes)) {
     if (node.id !== key) {
       issues.push({
@@ -52,7 +50,6 @@ export function validatePageTree(schema: RawPageData): TreeValidationIssue[] {
     }
   }
 
-  // 2. 校验根节点存在性、类型与顶层指针
   const root = schema.nodes[schema.rootId];
   if (!root || root.type !== 'PageRoot' || root.parentId !== null) {
     issues.push({
@@ -63,7 +60,6 @@ export function validatePageTree(schema: RawPageData): TreeValidationIssue[] {
     return issues;
   }
 
-  // 3. 基于显式栈（Heap Stack）做迭代 DFS，检测悬空引用、环路/多父共享、父子双向指针失配及超深嵌套
   const visited = new Set<string>([schema.rootId]);
   const stack: Array<{ id: string; depth: number }> = [{ id: schema.rootId, depth: 0 }];
 
@@ -79,6 +75,14 @@ export function validatePageTree(schema: RawPageData): TreeValidationIssue[] {
         message: `组件树嵌套深度超过安全上限 ${MAX_TREE_DEPTH}`,
       });
       continue;
+    }
+
+    if (!isContainerNodeType(currNode.type) && currNode.childrenIds.length > 0) {
+      issues.push({
+        code: 'LEAF_HAS_CHILDREN',
+        nodeId: current.id,
+        message: `叶子组件 "${currNode.id}" (${currNode.type}) 不允许挂载子节点`,
+      });
     }
 
     for (const childId of currNode.childrenIds) {
@@ -114,7 +118,6 @@ export function validatePageTree(schema: RawPageData): TreeValidationIssue[] {
     }
   }
 
-  // 4. 扫描所有从 rootId 不可达的孤儿节点（含非连通子环）
   for (const key of Object.keys(schema.nodes)) {
     if (!visited.has(key)) {
       issues.push({
@@ -139,3 +142,45 @@ export const PageSchema = RawPageSchema.superRefine((data, ctx) => {
 });
 
 export type PageData = z.infer<typeof PageSchema>;
+
+/**
+ * 通用 O(N) 外部数据源引用提取器：
+ * 遍历页面节点并查询 MaterialRegistry 中各组件声明的 `resource-ref` 字段，
+ * 自动按 provider 分组提取去重后的资源 ID 列表（接入新插件数据源时零代码修改）。
+ */
+export function extractBoundResources(schema: RawPageData): Record<string, string[]> {
+  const grouped = new Map<string, Set<string>>();
+
+  for (const node of Object.values(schema.nodes)) {
+    const refFields = materialRegistry.getResourceRefFields(node.type);
+    if (refFields.length === 0) continue;
+
+    const propsRecord = node.props as Record<string, unknown>;
+    for (const field of refFields) {
+      let bucket = grouped.get(field.provider);
+      if (!bucket) {
+        bucket = new Set<string>();
+        grouped.set(field.provider, bucket);
+      }
+
+      const rawVal = propsRecord[field.key];
+      if (field.multiple && Array.isArray(rawVal)) {
+        for (const item of rawVal) {
+          if (typeof item === 'string' && item.length > 0) {
+            bucket.add(item);
+          }
+        }
+      } else if (!field.multiple && typeof rawVal === 'string' && rawVal.length > 0) {
+        bucket.add(rawVal);
+      }
+    }
+  }
+
+  const result: Record<string, string[]> = {};
+  for (const [provider, idSet] of grouped.entries()) {
+    if (idSet.size > 0) {
+      result[provider] = Array.from(idSet);
+    }
+  }
+  return result;
+}

@@ -59,3 +59,17 @@
 * **根治方案与优化后效果**：
   调整事务内的加锁拓扑顺序：**先执行 `UPDATE coupons ...` 直接串行竞争父表行的排他锁 `X-Lock`（无锁升级环路），再执行 `INSERT INTO coupon_claims`**（若唯一索引冲突则整事务原子回滚归还库存）。
   修复后复测 `pnpm bench`：100 条异步流水 **0 死锁、0 重试**，瞬间完成落库达成 `remaining_stock = 0`，端到端领券吞吐量稳定达到 **`6,212 QPS`**（相比直接 DB 行锁 `849 QPS` 提升 **7.3 倍**，P95 延迟从 `253.65ms` 降至 `24.65ms`）。
+
+
+---
+
+## ADR-005：人机协同受控 Schema 编排、事务级 Undo 与动静分离 SSR 升级
+
+1. **为什么摒弃“AI 直出裸代码”与“全量 JSON 覆盖”，改用「NDJSON 增量 Patch + 三重运行时防线」**：
+   * 电商大促页面严禁不可审计的裸代码上线（存在金额精度偏差、漏传幂等键、漏埋曝光点位等资损风险）；而让大模型每次重吐整棵页面 JSON 延迟高且极易误伤无关楼层。
+   * 落地「AI 与人工共用同一套扁平树 Patch 管道」：服务端注入真实商品池（`products`）与独立券池（`coupons`）目录，约束模型按行输出 NDJSON 动作指令，并依次经过 **Zod 语法校验 → 目录真实 ID 引用核验（剔除幻觉 SKU / 拦截非法券 ID）→ 局部子树作用域锁（Scope Guard，选中楼层微调时物理隔离其它楼层）**。
+2. **事务级原子撤销栈（Transaction Undo）**：
+   * 将 AI 一轮对话流式输出的多条 Patch 指令聚合为单个 `HistoryEntry (patches: SchemaPatch[])`；流式到达期间画布实时渐进渲染，流结束提交为 1 条历史记录（中途异常则 `abortTransaction` 自动逆序回滚半成品），使运营按一次 `Cmd+Z` 即可原子撤回整轮 AI 修改。
+3. **动静分离数据绑定与 SSR 资源生命周期修复**：
+   * 解除页面 Schema 对商品价格及优惠券面额的静态硬编码，仅保存 `skuIds` 与 `couponId` 引用；SSR 阶段静态布局走 L1/L2 Singleflight 缓存，动态价格与实时售罄状态走 350ms 独立超时预算的 BFF 批量聚合（下游抖动仅降级局部动态卡片，不阻塞主会场渲染）。
+   * 修复 SSR `Promise.race` 超时熔断未在 `finally` 中调用 `clearTimeout` 导致高并发下悬空 Timer 堆积问题，以及补齐 `move_node` 祖先链防环校验与沙箱 `ResizeObserver` 尺寸同步。

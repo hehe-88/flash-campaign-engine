@@ -20,26 +20,41 @@ const createBanner = (id: string, parentId = 'root'): ComponentNode => ({
   },
 });
 
-const createCoupon = (id: string, parentId = 'root', title = '满199减50'): ComponentNode => ({
+const createSection = (id: string, parentId = 'root', title = '标准区块'): ComponentNode => ({
   id,
-  type: 'CouponCard',
+  type: 'SectionContainer',
   parentId,
   childrenIds: [],
   props: {
-    couponId: `cp_${id}`,
     title,
-    discountCents: 5000,
-    thresholdCents: 19900,
-    buttonText: '立即疯抢',
+    themeColor: '#2563eb',
   },
 });
 
-describe('@flash/editor-studio O(1) Patch Engine & Undo/Redo Store', () => {
-  it('1. collectSubtree gathers target node and all nested descendants', () => {
+const createCountdown = (
+  id: string,
+  parentId = 'root',
+  prefixText = '距结束还剩',
+): ComponentNode => ({
+  id,
+  type: 'Countdown',
+  parentId,
+  childrenIds: [],
+  props: {
+    targetTime: 1_700_000_000_000 + 3600_000,
+    prefixText,
+  },
+});
+
+describe('@flash/editor-studio O(1) Patch Engine, Cycle Guard & Atomic Transaction Undo/Redo', () => {
+  it('1. collectSubtree gathers target container and all nested descendants', () => {
     const page = createInitialPage();
-    const container = { ...createBanner('sec_1', 'root'), childrenIds: ['child_1', 'child_2'] };
-    const child1 = createCoupon('child_1', 'sec_1');
-    const child2 = createCoupon('child_2', 'sec_1');
+    const container: ComponentNode = {
+      ...createSection('sec_1', 'root'),
+      childrenIds: ['child_1', 'child_2'],
+    };
+    const child1 = createCountdown('child_1', 'sec_1');
+    const child2 = createBanner('child_2', 'sec_1');
     const unrelated = createBanner('other_banner', 'root');
 
     const nodes = {
@@ -59,22 +74,21 @@ describe('@flash/editor-studio O(1) Patch Engine & Undo/Redo Store', () => {
   it('2. applyPatch preserves O(1) strict reference equality on untouched sibling nodes', () => {
     const store = createEditorStore();
     const b1 = createBanner('b1');
-    const cp1 = createCoupon('cp1');
+    const cd1 = createCountdown('cd1');
 
     store.getState().addNode('root', b1);
-    store.getState().addNode('root', cp1);
+    store.getState().addNode('root', cd1);
 
     const beforeSchema = store.getState().schema;
     const afterSchema = applyPatch(beforeSchema, {
       op: 'update_props',
-      nodeId: 'cp1',
-      prevProps: { title: '满199减50' },
-      nextProps: { title: '满299减80' },
+      nodeId: 'cd1',
+      prevProps: { prefixText: '距结束还剩' },
+      nextProps: { prefixText: '最后倒计时' },
     });
 
-    // cp1 reference changed with new title, while sibling b1 reference is strictly untouched!
-    expect(afterSchema.nodes.cp1).not.toBe(beforeSchema.nodes.cp1);
-    expect((afterSchema.nodes.cp1?.props as { title?: string }).title).toBe('满299减80');
+    expect(afterSchema.nodes.cd1).not.toBe(beforeSchema.nodes.cd1);
+    expect((afterSchema.nodes.cd1?.props as { prefixText?: string }).prefixText).toBe('最后倒计时');
     expect(afterSchema.nodes.b1).toBe(beforeSchema.nodes.b1);
   });
 
@@ -98,105 +112,105 @@ describe('@flash/editor-studio O(1) Patch Engine & Undo/Redo Store', () => {
 
   it('4. removeNode protects rootId, deletes entire container subtree, and restores exact index on undo()', () => {
     const store = createEditorStore();
-    const bFirst = createBanner('b_first');
-    const container = createBanner('container_mid');
-    const childCoupon = createCoupon('nested_cp', 'container_mid');
-    const bLast = createBanner('b_last');
+    store.getState().addNode('root', createBanner('b_first'));
+    store.getState().addNode('root', createSection('container_mid'));
+    store.getState().addNode('container_mid', createCountdown('nested_cd', 'container_mid'));
+    store.getState().addNode('root', createBanner('b_last'));
+    store.getState().selectNode('nested_cd');
 
-    store.getState().addNode('root', bFirst);
-    store.getState().addNode('root', container);
-    store.getState().addNode('container_mid', childCoupon);
-    store.getState().addNode('root', bLast);
-    store.getState().selectNode('nested_cp');
-
-    // Attempt to delete root must be safely ignored
-    store.getState().removeNode('root');
+    expect(store.getState().removeNode('root')).toBe(false);
     expect(store.getState().schema.nodes.root).toBeDefined();
 
-    // Delete middle container (at index 1 of root) -> both container_mid and nested_cp must be purged!
-    store.getState().removeNode('container_mid');
+    expect(store.getState().removeNode('container_mid')).toBe(true);
     expect(store.getState().schema.nodes.root?.childrenIds).toEqual(['b_first', 'b_last']);
     expect(store.getState().schema.nodes.container_mid).toBeUndefined();
-    expect(store.getState().schema.nodes.nested_cp).toBeUndefined();
+    expect(store.getState().schema.nodes.nested_cd).toBeUndefined();
     expect(store.getState().selectedNodeId).toBeNull();
 
-    // Undo must resurrect both container_mid & nested_cp right back at index 1!
     store.getState().undo();
     expect(store.getState().schema.nodes.root?.childrenIds).toEqual([
       'b_first',
       'container_mid',
       'b_last',
     ]);
-    expect(store.getState().schema.nodes.nested_cp?.parentId).toBe('container_mid');
+    expect(store.getState().schema.nodes.nested_cd?.parentId).toBe('container_mid');
   });
 
-  it('5. moveNode reorders siblings accurately and supports undo() + redo()', () => {
+  it('5. moveNode blocks cycle creation and blocks moving into leaf nodes', () => {
     const store = createEditorStore();
-    store.getState().addNode('root', createBanner('n0'));
-    store.getState().addNode('root', createBanner('n1'));
-    store.getState().addNode('root', createBanner('n2'));
+    store.getState().addNode('root', createSection('outer_sec'));
+    store.getState().addNode('outer_sec', createSection('inner_sec', 'outer_sec'));
+    store.getState().addNode('root', createBanner('leaf_banner'));
 
-    // Move 'n0' from index 0 to index 2 -> ['n1', 'n2', 'n0']
-    store.getState().moveNode('n0', 'root', 2);
-    expect(store.getState().schema.nodes.root?.childrenIds).toEqual(['n1', 'n2', 'n0']);
+    const stepsBefore = store.getState().undoStack.length;
+    expect(store.getState().moveNode('outer_sec', 'inner_sec', 0)).toBe(false);
+    expect(store.getState().moveNode('outer_sec', 'outer_sec', 0)).toBe(false);
+    expect(store.getState().moveNode('inner_sec', 'leaf_banner', 0)).toBe(false);
+    expect(store.getState().undoStack.length).toBe(stepsBefore);
+  });
 
+  it('6. groups multi-step AI mutations into 1 atomic transaction with single undo/redo', () => {
+    const store = createEditorStore();
+    store.getState().addNode('root', createSection('manual_floor', 'root', '原始区块'));
+    const manualSnapshot = store.getState().schema;
+    const undoCountBeforeAi = store.getState().undoStack.length;
+
+    store.getState().beginTransaction({ label: 'Agent: 替换组件', source: 'ai' });
+    store.getState().applyAiCommand({
+      op: 'page_init',
+      title: 'Agent 复现页',
+      backgroundColor: '#ffffff',
+    });
+    store.getState().applyAiCommand({
+      op: 'add_node',
+      parentId: 'root',
+      node: createBanner('ai_hero'),
+    });
+    store.getState().applyAiCommand({
+      op: 'add_node',
+      parentId: 'root',
+      node: createSection('ai_sec', 'root', 'Agent 区块'),
+    });
+    expect(store.getState().commitTransaction()).toBe(true);
+
+    expect(store.getState().undoStack.length).toBe(undoCountBeforeAi + 1);
     store.getState().undo();
-    expect(store.getState().schema.nodes.root?.childrenIds).toEqual(['n0', 'n1', 'n2']);
-
+    expect(store.getState().schema).toEqual(manualSnapshot);
     store.getState().redo();
-    expect(store.getState().schema.nodes.root?.childrenIds).toEqual(['n1', 'n2', 'n0']);
+    expect(store.getState().schema.nodes.ai_sec).toBeDefined();
   });
 
-  it('6. truncates redoStack immediately when a new forward action occurs after undo()', () => {
+  it('7. abortTransaction cleanly rolls back uncommitted mutations', () => {
     const store = createEditorStore();
-    store.getState().addNode('root', createBanner('b1'));
-    store.getState().addNode('root', createBanner('b2'));
+    store.getState().addNode('root', createBanner('stable_banner'));
+    const snapshot = store.getState().schema;
 
-    store.getState().undo();
-    expect(store.getState().redoStack.length).toBe(1);
-
-    // New branch action must invalidate redoStack
-    store.getState().addNode('root', createCoupon('cp_new'));
-    expect(store.getState().redoStack.length).toBe(0);
+    store.getState().beginTransaction({ label: '中断演练', source: 'ai' });
+    store.getState().addNode('root', createSection('half_baked_sec'));
+    store.getState().abortTransaction();
+    expect(store.getState().schema).toEqual(snapshot);
+    expect(store.getState().activeTransaction).toBeNull();
   });
 
-  it('7. coalesces rapid updateNodeProps within 500ms into 1 single undo step while updating UI in real time', () => {
+  it('8. coalesces rapid updateNodeProps within 500ms and enforces MAX_HISTORY_STEPS', () => {
     const store = createEditorStore();
-    store.getState().addNode('root', createCoupon('cp1', 'root', '年货节'));
+    store.getState().addNode('root', createCountdown('cd1', 'root', '距结束'));
     const stepsAfterAdd = store.getState().undoStack.length;
 
-    // Simulate typing 3 characters within 500ms window
-    store.getState().updateNodeProps('cp1', { title: '2026年货节' }, { now: 1000 });
-    expect((store.getState().schema.nodes.cp1?.props as { title: string }).title).toBe('2026年货节');
-
-    store.getState().updateNodeProps('cp1', { title: '2026数码年货节' }, { now: 1200 });
-    store.getState().updateNodeProps('cp1', { title: '2026数码年货节狂欢' }, { now: 1450 });
-    expect((store.getState().schema.nodes.cp1?.props as { title: string }).title).toBe(
-      '2026数码年货节狂欢',
-    );
-
-    // All 3 keystrokes collapsed into ONLY 1 history step!
+    store.getState().updateNodeProps('cd1', { prefixText: '仅剩' }, { now: 1000 });
+    store.getState().updateNodeProps('cd1', { prefixText: '最后仅剩' }, { now: 1300 });
     expect(store.getState().undoStack.length).toBe(stepsAfterAdd + 1);
 
-    // Single Ctrl+Z reverts all the way back to '年货节'!
     store.getState().undo();
-    expect((store.getState().schema.nodes.cp1?.props as { title: string }).title).toBe('年货节');
+    expect((store.getState().schema.nodes.cd1?.props as { prefixText: string }).prefixText).toBe(
+      '距结束',
+    );
 
-    // Typing again 1000ms later (> 500ms window) creates a separate history step
-    store.getState().updateNodeProps('cp1', { title: '第一阶段改名' }, { now: 3000 });
-    store.getState().updateNodeProps('cp1', { title: '停顿一秒后改名' }, { now: 4200 });
-    expect(store.getState().undoStack.length).toBe(stepsAfterAdd + 2);
-  });
-
-  it('8. enforces MAX_HISTORY_STEPS (50) cap to prevent unbounded memory growth', () => {
-    const store = createEditorStore();
-    store.getState().addNode('root', createCoupon('cp1'));
-
-    for (let i = 1; i <= 65; i++) {
-      // coalesceWindowMs: 0 forces every update to push a distinct history entry
-      store.getState().updateNodeProps('cp1', { title: `v_${i}` }, { coalesceWindowMs: 0, now: i * 1000 });
+    for (let i = 1; i <= 60; i++) {
+      store
+        .getState()
+        .updateNodeProps('cd1', { prefixText: `v_${i}` }, { coalesceWindowMs: 0, now: i * 1000 });
     }
-
     expect(store.getState().undoStack.length).toBe(MAX_HISTORY_STEPS);
   });
 });

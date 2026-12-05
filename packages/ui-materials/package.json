@@ -7,6 +7,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./dev-drafts": {
+      "types": "./src/design/dev-drafts.ts",
+      "default": "./src/design/dev-drafts.ts"
     }
   },
   "scripts": {

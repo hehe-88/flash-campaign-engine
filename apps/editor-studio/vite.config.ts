@@ -6,5 +6,8 @@ export default defineConfig({
   server: {
     port: 5188,
     strictPort: true,
+    fs: {
+      allow: ['../..'],
+    },
   },
 });

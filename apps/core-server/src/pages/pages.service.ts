@@ -1,255 +1,143 @@
 import { PageSchema, type PageData } from '@flash/schema-protocol';
-import {
-  BadRequestException,
-  Inject,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
-import { computeGrayBucket, shouldHitGrayRelease } from '../common/gray-hash.js';
-import { writeStaticHtmlSnapshot } from '../common/static-snapshot.js';
-import { CouponsService } from '../coupons/coupons.service.js';
-import { PrismaService } from '../infra/prisma.service.js';
-import { RedisService } from '../infra/redis.service.js';
+import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { LocalStoreService, type LocalPageRecord } from '../storage/local-store.service.js';
+
+export interface PageAuditIssue {
+  severity: 'error' | 'warning';
+  nodeId: string;
+  nodeType: string;
+  message: string;
+  suggestion?: string;
+}
 
 @Injectable()
 export class PagesService {
-  constructor(
-    @Inject(PrismaService) private readonly prisma: PrismaService,
-    @Inject(RedisService) private readonly redis: RedisService,
-    @Inject(CouponsService) private readonly couponsService: CouponsService,
-  ) {}
+  constructor(@Inject(LocalStoreService) private readonly store: LocalStoreService) {}
 
-  async getPageBySlug(slug: string) {
-    const page = await this.prisma.page.findUnique({
-      where: { slug },
-      include: {
-        releases: {
-          orderBy: { versionNum: 'desc' },
-          select: {
-            id: true,
-            versionNum: true,
-            staticHtmlPath: true,
-            createdAt: true,
-          },
-        },
-        coupons: {
-          orderBy: { createdAt: 'asc' },
-        },
-      },
-    });
+  private normalizeSlug(raw: string): string {
+    const cleaned = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return cleaned || 'design';
+  }
 
-    if (!page) {
-      throw new NotFoundException(`Campaign page "${slug}" not found`);
+  private generateUniqueSlug(title: string, requestedSlug?: string): string {
+    const base = this.normalizeSlug(requestedSlug || title);
+    if (!this.store.getPageBySlug(base)) return base;
+    for (let i = 0; i < 6; i++) {
+      const candidate = `${base}-${Date.now().toString(36).slice(-4)}${i ? i : ''}`;
+      if (!this.store.getPageBySlug(candidate)) return candidate;
     }
+    return `${base}-${Math.random().toString(36).slice(2, 7)}`;
+  }
 
+  listPages() {
+    return this.store.listPages().map((p) => {
+      const meta = (p.designMeta ?? null) as { analysis?: { components?: unknown[] } } | null;
+      return {
+        id: p.id,
+        slug: p.slug,
+        title: p.title,
+        componentCount: meta?.analysis?.components?.length ?? 0,
+        updatedAt: p.updatedAt,
+      };
+    });
+  }
+
+  getPageBySlug(slug: string): LocalPageRecord {
+    const page = this.store.getPageBySlug(slug);
+    if (!page) {
+      throw new NotFoundException(`未找到设计会话 "${slug}"`);
+    }
     return page;
   }
 
-  async saveDraft(slug: string, rawSchema: unknown) {
-    const parsed = PageSchema.safeParse(rawSchema);
+  createPage(body: { slug?: string; title?: string; schema?: unknown; designMeta?: unknown }) {
+    const parsed = PageSchema.safeParse(body.schema);
     if (!parsed.success) {
       throw new BadRequestException({
-        message: '双向扁平树 Schema 校验不通过',
+        message: '页面 Schema 校验未通过',
         issues: parsed.error.issues,
       });
     }
-
-    const rootNode = parsed.data.nodes[parsed.data.rootId];
-    const nextTitle =
-      rootNode && rootNode.type === 'PageRoot' ? rootNode.props.title : slug;
-
-    return this.prisma.page.update({
-      where: { slug },
-      data: {
-        title: nextTitle,
-        draftSchema: parsed.data as unknown as object,
-      },
+    const rootTitle = (parsed.data.nodes[parsed.data.rootId]?.props as { title?: string })?.title;
+    const title = (body.title?.trim() || rootTitle || '未命名设计稿').slice(0, 128);
+    const slug = this.generateUniqueSlug(title, body.slug);
+    return this.store.createPage({
+      slug,
+      title,
+      draftSchema: parsed.data,
+      designMeta: body.designMeta ?? null,
     });
   }
 
-  /**
-   * 冻结发布不可变版本快照（核心壁垒模块 4 + 模块 2.3 L3 静态容灾生成）：
-   * 1. 在事务内生成递增 `version_num`（联合唯一索引 `@@unique([pageId, versionNum])` 防并发冲突）；
-   * 2. 预渲染纯静态 HTML 落盘供 SSR 故障兜底；
-   * 3. 切换 `activeReleaseId`（或 `grayReleaseId`），并通过 Redis Pub/Sub 毫秒级广播清空全集群缓存！
-   */
-  async publishRelease(
-    slug: string,
-    options: { asGray?: boolean; grayRatio?: number },
-  ) {
-    const page = await this.prisma.page.findUnique({ where: { slug } });
-    if (!page) throw new NotFoundException(`Page "${slug}" not found`);
-
-    const validated = PageSchema.parse(page.draftSchema);
-
-    const createdRelease = await this.prisma.$transaction(async (tx) => {
-      const latest = await tx.pageRelease.findFirst({
-        where: { pageId: page.id },
-        orderBy: { versionNum: 'desc' },
-        select: { versionNum: true },
+  saveDraft(slug: string, body: { schema?: unknown; designMeta?: unknown }) {
+    const existing = this.getPageBySlug(slug);
+    const parsed = PageSchema.safeParse(body.schema);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        message: '草稿 Schema 校验未通过',
+        issues: parsed.error.issues,
       });
-      const nextVersion = (latest?.versionNum ?? 0) + 1;
+    }
+    const rootTitle = (parsed.data.nodes[parsed.data.rootId]?.props as { title?: string })?.title;
+    const updated = this.store.updatePage(slug, {
+      title: (rootTitle || existing.title).slice(0, 128),
+      draftSchema: parsed.data,
+      ...(body.designMeta !== undefined ? { designMeta: body.designMeta } : {}),
+    });
+    if (!updated) throw new NotFoundException(`未找到设计会话 "${slug}"`);
+    return updated;
+  }
 
-      const staticHtmlPath = writeStaticHtmlSnapshot({
-        slug,
-        versionNum: nextVersion,
-        schema: validated,
-        isActivePrimary: !options.asGray,
+  deletePage(slug: string) {
+    if (!this.store.deletePage(slug)) {
+      throw new NotFoundException(`未找到设计会话 "${slug}"`);
+    }
+    return { deleted: true, slug };
+  }
+
+  auditSchema(rawSchema: unknown) {
+    const parsed = PageSchema.safeParse(rawSchema);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        message: 'Schema 校验失败',
+        issues: parsed.error.issues,
       });
+    }
+    const schema: PageData = parsed.data;
+    const issues: PageAuditIssue[] = [];
 
-      const release = await tx.pageRelease.create({
-        data: {
-          pageId: page.id,
-          versionNum: nextVersion,
-          schemaSnapshot: validated as unknown as object,
-          staticHtmlPath,
-        },
-      });
-
-      if (options.asGray) {
-        await tx.page.update({
-          where: { id: page.id },
-          data: {
-            grayReleaseId: release.id,
-            grayRatio: Math.max(1, Math.min(100, options.grayRatio ?? 30)),
-          },
-        });
-      } else {
-        await tx.page.update({
-          where: { id: page.id },
-          data: {
-            activeReleaseId: release.id,
-          },
+    for (const node of Object.values(schema.nodes)) {
+      if (node.type.startsWith('design.') && node.type.endsWith('@dev')) {
+        issues.push({
+          severity: 'error',
+          nodeId: node.id,
+          nodeType: node.type,
+          message: `节点 ${node.id} 仍挂载本地热更新草稿 ${node.type}，尚未冻结入库`,
+          suggestion: '在右侧面板点击「冻结发布正式版」或运行 pnpm design:component publish',
         });
       }
-
-      return release;
-    });
-
-    await this.redis.purgePageCacheAndBroadcast(
-      slug,
-      options.asGray ? 'publish_gray' : 'publish_active',
-    );
-
-    return createdRelease;
-  }
-
-  async updateGrayStrategy(
-    slug: string,
-    params: { grayReleaseId: string | null; grayRatio: number },
-  ) {
-    const clampedRatio = Math.max(0, Math.min(100, Math.round(params.grayRatio)));
-    const updated = await this.prisma.page.update({
-      where: { slug },
-      data: {
-        grayReleaseId: clampedRatio === 0 ? null : params.grayReleaseId,
-        grayRatio: params.grayReleaseId ? clampedRatio : 0,
-      },
-    });
-
-    await this.redis.purgePageCacheAndBroadcast(slug, 'update_gray');
-    return updated;
-  }
-
-  /**
-   * 0.1ms 秒级紧急回滚：
-   * 无需重新构建代码或覆盖快照，仅需将 `activeReleaseId` 切回目标历史版本并关闭灰度，同时广播失效 L1/L2 缓存！
-   */
-  async rollbackToRelease(slug: string, targetReleaseId: string) {
-    const page = await this.prisma.page.findUnique({ where: { slug } });
-    if (!page) throw new NotFoundException(`Page "${slug}" not found`);
-
-    const targetRelease = await this.prisma.pageRelease.findFirst({
-      where: { id: targetReleaseId, pageId: page.id },
-    });
-    if (!targetRelease) {
-      throw new NotFoundException(`Release "${targetReleaseId}" not found for page "${slug}"`);
+      if (node.type === 'DesignGap') {
+        issues.push({
+          severity: 'error',
+          nodeId: node.id,
+          nodeType: node.type,
+          message: `节点 ${node.id} 仍是未开发的组件缺口（DesignGap）`,
+          suggestion: '使用 Agent 2 生成该组件并替换后再通过门禁',
+        });
+      }
     }
 
-    // 同步刷新最新主容灾快照文件
-    writeStaticHtmlSnapshot({
-      slug,
-      versionNum: targetRelease.versionNum,
-      schema: targetRelease.schemaSnapshot as unknown as PageData,
-      isActivePrimary: true,
-    });
-
-    const updated = await this.prisma.page.update({
-      where: { id: page.id },
-      data: {
-        activeReleaseId: targetRelease.id,
-        grayReleaseId: null,
-        grayRatio: 0,
-      },
-    });
-
-    await this.redis.purgePageCacheAndBroadcast(slug, 'emergency_rollback');
-    return updated;
-  }
-
-  /**
-   * 供 C 端 SSR 引擎回源查询页面路由指针与快照内容
-   */
-  async getPagePointerMeta(slug: string) {
-    const page = await this.prisma.page.findUnique({
-      where: { slug },
-      select: {
-        id: true,
-        slug: true,
-        title: true,
-        activeReleaseId: true,
-        grayReleaseId: true,
-        grayRatio: true,
-      },
-    });
-    if (!page || !page.activeReleaseId) {
-      throw new NotFoundException(`Published page "${slug}" not found`);
-    }
-    return page;
-  }
-
-  async getReleaseSnapshotById(releaseId: string) {
-    const release = await this.prisma.pageRelease.findUnique({
-      where: { id: releaseId },
-      include: {
-        page: {
-          select: {
-            id: true,
-            slug: true,
-            title: true,
-          },
-        },
-      },
-    });
-    if (!release) {
-      throw new NotFoundException(`Release "${releaseId}" not found`);
-    }
-    return release;
-  }
-
-  async resolveRenderTarget(slug: string, uid: string) {
-    const pointer = await this.getPagePointerMeta(slug);
-    const isGray = shouldHitGrayRelease(
-      slug,
-      uid,
-      pointer.grayReleaseId,
-      pointer.grayRatio,
-    );
-    const targetReleaseId =
-      isGray && pointer.grayReleaseId ? pointer.grayReleaseId : pointer.activeReleaseId!;
-    const release = await this.getReleaseSnapshotById(targetReleaseId);
-    const couponMap = await this.couponsService.getLiveCouponStates(pointer.id, uid);
-
+    const blockingCount = issues.filter((i) => i.severity === 'error').length;
+    const warningCount = issues.filter((i) => i.severity === 'warning').length;
     return {
-      pageId: pointer.id,
-      slug: pointer.slug,
-      releaseId: release.id,
-      versionNum: release.versionNum,
-      isGray,
-      bucket: computeGrayBucket(slug, uid),
-      grayRatio: pointer.grayRatio,
-      schema: release.schemaSnapshot as unknown as PageData,
-      couponMap,
+      ok: blockingCount === 0,
+      blockingCount,
+      warningCount,
+      issues,
     };
   }
 }
