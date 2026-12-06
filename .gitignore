@@ -10,7 +10,7 @@ out/
 *.tsbuildinfo
 
 # Environment
-.env
+.env*
 .env.local
 .env.*.local
 
