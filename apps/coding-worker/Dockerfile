@@ -1,7 +1,7 @@
 FROM node:22-alpine
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@10.7.1 --activate
+RUN apk add --no-cache openssl && corepack enable && corepack prepare pnpm@10.7.1 --activate
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/schema-protocol/package.json ./packages/schema-protocol/
@@ -17,7 +17,7 @@ COPY apps/sandbox-runner ./apps/sandbox-runner
 COPY apps/core-server ./apps/core-server
 COPY apps/coding-worker ./apps/coding-worker
 
-RUN pnpm --filter @flash/core-server exec prisma generate || true
+RUN pnpm --filter @flash/core-server exec prisma generate
 
 ENV NODE_ENV=production
 ENV STORAGE_MODE=cloud
