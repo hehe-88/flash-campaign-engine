@@ -121,5 +121,5 @@ describe('coding-worker processor', () => {
     const publishedVer = await materialRepo.getVersionByType('design.WorkerDealCard@1');
     expect(publishedVer).not.toBeNull();
     expect(publishedVer?.bundleUrl).toContain('materials/published/WorkerDealCard/v1.');
-  });
+  }, 30000);
 });

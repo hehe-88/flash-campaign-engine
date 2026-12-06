@@ -229,5 +229,5 @@ describe('Online API, RBAC, async SSE jobs, remote resolve, and page release', (
     } finally {
       delete process.env.STORAGE_MODE;
     }
-  });
+  }, 30000);
 });

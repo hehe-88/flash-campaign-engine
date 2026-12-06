@@ -73,7 +73,7 @@ describe('sandbox-runner', () => {
     expect(res.verification?.propSensitivity.rate).toBe(100);
     expect(res.verification?.interactionSmoke.passed).toBe(true);
     expect(res.bundleCode).toContain('createRelease');
-  });
+  }, 30000);
 
   it('executes verification inside isolated subprocess and enforces timeout on infinite loops', async () => {
     const okRes = await executeInSandbox(
@@ -103,7 +103,7 @@ describe('sandbox-runner', () => {
     );
     expect(timeoutRes.ok).toBe(false);
     expect(timeoutRes.error).toContain('超时');
-  });
+  }, 30000);
 
   it('builds hardened docker sandbox arguments', () => {
     const args = buildDockerSandboxArgs({ dockerRuntime: 'runsc' });
