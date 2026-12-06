@@ -1,0 +1,76 @@
+name: Verify & Auto Deploy to Server
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Typecheck & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.7.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run typecheck and unit tests
+        run: pnpm typecheck && pnpm test
+
+  deploy:
+    name: SSH Pull & Rebuild Containers
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          SSH_PORT="${SERVER_PORT:-22}"
+          ssh-keyscan -p "$SSH_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/id_deploy -p "$SSH_PORT" "${SERVER_USER}@${SERVER_HOST}" bash -s -- "$DEPLOY_PATH" <<'EOF'
+            set -euo pipefail
+            APP_DIR="$1"
+            cd "$APP_DIR"
+
+            echo "==> 1. 拉取最新 main 代码（.env.production 已被 gitignore，不会丢失）"
+            git fetch origin main
+            git reset --hard origin/main
+
+            echo "==> 2. 仅重建并重启业务容器（不动 postgres / redis）"
+            docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build \
+              core-server coding-worker editor-studio preview-runtime
+
+            echo "==> 3. 清理旧悬空镜像，防止 40G 磁盘被占满"
+            docker image prune -f
+
+            echo "==> 4. 检查容器状态"
+            docker compose -f docker-compose.prod.yml ps
+          EOF
