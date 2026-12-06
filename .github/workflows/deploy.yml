@@ -36,14 +36,12 @@ jobs:
         run: pnpm typecheck && pnpm test
 
   deploy:
-    name: Sync Code via SSH & Rebuild Containers
+    name: SSH Pull & Rebuild Containers
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Sync code & rebuild containers over SSH
+      - name: Pull & rebuild on server via SSH
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
@@ -58,28 +56,29 @@ jobs:
           SSH_PORT="${SERVER_PORT:-22}"
           ssh-keyscan -p "$SSH_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
 
-          echo "==> 1. 直接由 GitHub Actions 经 SSH 推送最新代码到服务器（绕过国内服务器连 GitHub 超时/TLS 断开）"
-          tar \
-            --exclude='.git' \
-            --exclude='node_modules' \
-            --exclude='.pnpm-store' \
-            --exclude='.env' \
-            --exclude='.env.production' \
-            --exclude='.env.local' \
-            --exclude='storage' \
-            --exclude='dist' \
-            -czf - . | ssh -i ~/.ssh/id_deploy -p "$SSH_PORT" "${SERVER_USER}@${SERVER_HOST}" \
-              "mkdir -p '$DEPLOY_PATH' && tar -xzf - -C '$DEPLOY_PATH'"
-
-          echo "==> 2. 重建并重启业务容器"
           ssh -i ~/.ssh/id_deploy -p "$SSH_PORT" "${SERVER_USER}@${SERVER_HOST}" bash -s -- "$DEPLOY_PATH" <<'EOF'
             set -euo pipefail
             APP_DIR="$1"
             cd "$APP_DIR"
 
-            docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build \
-              core-server coding-worker editor-studio preview-runtime
+            echo "==> 1. 拉取最新 main 代码（自动重试 3 次，强制 HTTP/1.1 降低 TLS 断连概率）"
+            for i in 1 2 3; do
+              if git -c http.version=HTTP/1.1 fetch origin main; then
+                break
+              fi
+              echo "git fetch 第 $i 次失败，3 秒后重试..."
+              [ "$i" -eq 3 ] && exit 1
+              sleep 3
+            done
+            git reset --hard origin/main
 
+            echo "==> 2. 逐个重建并启动业务容器（避免 2 核服务器并行构建卡死）"
+            for svc in core-server coding-worker editor-studio preview-runtime; do
+              echo "--- Building & restarting $svc ---"
+              docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build "$svc"
+            done
+
+            echo "==> 3. 清理旧悬空镜像"
             docker image prune -f
             docker compose -f docker-compose.prod.yml ps
           EOF
