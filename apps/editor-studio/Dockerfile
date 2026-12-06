@@ -1,7 +1,9 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@10.7.1 --activate
+RUN npm config set registry https://registry.npmmirror.com \
+  && npm install -g pnpm@10.7.1 \
+  && pnpm config set registry https://registry.npmmirror.com
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/schema-protocol/package.json ./packages/schema-protocol/
