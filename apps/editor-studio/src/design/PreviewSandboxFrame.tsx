@@ -36,7 +36,8 @@ export function PreviewSandboxFrame({
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== normalizedOrigin) return;
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      if (event.origin !== 'null' && event.origin !== normalizedOrigin) return;
       const parsed = PreviewSandboxMessageSchema.safeParse(event.data);
       if (!parsed.success) return;
 
@@ -64,8 +65,10 @@ export function PreviewSandboxFrame({
       selectedNodeId,
       remoteMaterials,
     };
-    iframeRef.current.contentWindow.postMessage(payload, normalizedOrigin);
-  }, [ready, pageSchema, mode, selectedNodeId, remoteMaterials, normalizedOrigin]);
+    // sandbox="allow-scripts"（无 allow-same-origin）会使 iframe 拥有 opaque "null" origin，
+    // 已锁定向本 iframeRef.current.contentWindow 发送，使用 '*' 避免被目标 origin 静默拦截。
+    iframeRef.current.contentWindow.postMessage(payload, '*');
+  }, [ready, pageSchema, mode, selectedNodeId, remoteMaterials]);
 
   return (
     <iframe

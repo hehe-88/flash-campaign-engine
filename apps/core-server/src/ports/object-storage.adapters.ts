@@ -110,6 +110,9 @@ export class S3ObjectStorageAdapter implements IObjectStorageService {
       region,
       ...(endpoint ? { endpoint } : {}),
       forcePathStyle: config?.forcePathStyle ?? process.env.S3_FORCE_PATH_STYLE === 'true',
+      // 兼容阿里云 OSS / 腾讯云 COS / MinIO：关闭 AWS SDK v3 默认附加的 CRC32 校验头，避免 400 签名错误
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
       ...(accessKeyId && secretAccessKey
         ? { credentials: { accessKeyId, secretAccessKey } }
         : {}),

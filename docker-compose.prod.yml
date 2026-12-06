@@ -51,8 +51,8 @@ services:
       EXECUTION_MODE: queue
       DATABASE_URL: postgresql://flash:${POSTGRES_PASSWORD:-flash_dev_pass}@postgres:5432/flash_campaign
       REDIS_URL: redis://redis:6379/0
-      S3_ENDPOINT: http://minio:9000
-      S3_FORCE_PATH_STYLE: "true"
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_FORCE_PATH_STYLE: "${S3_FORCE_PATH_STYLE:-true}"
     ports:
       - "4000:4000"
     depends_on:
@@ -72,8 +72,8 @@ services:
       SANDBOX_MODE: ${SANDBOX_MODE:-subprocess}
       DATABASE_URL: postgresql://flash:${POSTGRES_PASSWORD:-flash_dev_pass}@postgres:5432/flash_campaign
       REDIS_URL: redis://redis:6379/0
-      S3_ENDPOINT: http://minio:9000
-      S3_FORCE_PATH_STYLE: "true"
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_FORCE_PATH_STYLE: "${S3_FORCE_PATH_STYLE:-true}"
     depends_on:
       postgres:
         condition: service_healthy
