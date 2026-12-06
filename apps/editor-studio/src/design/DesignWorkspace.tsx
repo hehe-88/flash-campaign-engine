@@ -122,9 +122,15 @@ async function requestJson<T = unknown>(
   path: string,
   init?: { method?: string; body?: unknown },
 ): Promise<T> {
+  const token =
+    typeof window !== 'undefined' ? window.localStorage.getItem('flash_auth_token') : null;
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
   const res = await fetch(api + path, {
     method: init?.method ?? 'GET',
-    headers: init?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers: Object.keys(headers).length ? headers : undefined,
     body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;

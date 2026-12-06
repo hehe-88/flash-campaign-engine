@@ -10,10 +10,9 @@ out/
 *.tsbuildinfo
 
 # Environment
-.env
+.env*
 .env.local
 .env.*.local
-
 # Test & coverage
 coverage/
 

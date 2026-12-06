@@ -53,7 +53,11 @@ export function DesignEvalDashboard({ apiBase }: { apiBase: string }) {
     setLoading(true);
     setError('');
     try {
-      const res = await fetch(`${apiBase}/evals/summary`);
+      const token =
+        typeof window !== 'undefined' ? window.localStorage.getItem('flash_auth_token') : null;
+      const res = await fetch(`${apiBase}/evals/summary`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       const body = (await res.json()) as EvalSummaryResponse & { message?: string };
       if (!res.ok) throw new Error(body.message ?? `HTTP ${res.status}`);
       setData(body);
@@ -70,7 +74,12 @@ export function DesignEvalDashboard({ apiBase }: { apiBase: string }) {
     setError('');
     setRunLog('');
     try {
-      const res = await fetch(`${apiBase}/evals/run`, { method: 'POST' });
+      const token =
+        typeof window !== 'undefined' ? window.localStorage.getItem('flash_auth_token') : null;
+      const res = await fetch(`${apiBase}/evals/run`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       const body = (await res.json()) as {
         stdout?: string;
         stderr?: string;
